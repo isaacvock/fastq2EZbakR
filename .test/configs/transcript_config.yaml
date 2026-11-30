@@ -111,6 +111,10 @@ flat_annotation: "data/annotation/flat.gtf"
 mutpos: False
 
 
+# Add a full-gene "transcript" to annotation used for STAR + RSEM to quantify pre-mRNA.
+quantify_premRNA: False
+
+
 # Types of mutations to make tracks for otherwise
   # Comma separated string of mutation type
   # Examples:
@@ -128,6 +132,9 @@ minqual: 40
 # String common to spike-in gene_ids in annotation gtf
   # If you have no spike-ins, then this should be "\"\"", i.e., an empty string ("")
 spikename: "\"\""
+
+WSL: False
+remove_tags: True
 
 ##### OTHER FEATURECOUNTS PARAMETERS #####
 # Parameters automatically specified:

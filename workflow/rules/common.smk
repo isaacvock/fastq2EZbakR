@@ -158,8 +158,23 @@ def _list_sample_fastqs(fastq_path):
     return fastq_files
 
 
-def get_raw_input_fastqs(wildcards):
-    logger.debug("Resolving raw input for sample: {}".format(wildcards.sample))
+# Define the function to get input FASTQ files
+# Suggested in issue #23: https://github.com/isaacvock/fastq2EZbakR/issues/23
+def get_input_fastqs(wildcards, raw_only=False):
+    umi_extract_active = (
+        not raw_only
+        and bool(config.get("umi_enabled", False))
+        and bool(config.get("umi_extract", True))
+        and not bool(config.get("bam2bakr", False))
+    )
+    if umi_extract_active:
+        reads = [1, 2] if config.get("PE", False) else [1]
+        return [
+            "results/umi_extracted/{}.{}.fastq.gz".format(wildcards.sample, read)
+            for read in reads
+        ]
+
+    logger.debug("Resolving input for sample: {}".format(wildcards.sample))
 
     if config.get("download_fastqs", False):
         sra_reads = ["_1.fastq", "_2.fastq"] if config.get("PE", False) else [".fastq"]
@@ -179,14 +194,8 @@ def get_raw_input_fastqs(wildcards):
     return fastq_files
 
 
-# Define the function to get input FASTQ files (post-UMI extraction when active)
-def get_input_fastqs(wildcards):
-    if UMI_EXTRACT_ACTIVE:
-        return [
-            "results/umi_extracted/{}.{}.fastq.gz".format(wildcards.sample, read)
-            for read in READS
-        ]
-    return get_raw_input_fastqs(wildcards)
+def get_raw_input_fastqs(wildcards):
+    return get_input_fastqs(wildcards, raw_only=True)
 
 
 # Check if fastq files are gzipped
