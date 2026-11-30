@@ -320,6 +320,9 @@ def test_tracks_bigwig_igv_session_and_nrseq_qc():
             ]
         )
         gen_data = json.load(open(g_out, "r", encoding="utf-8"))
+        assert gen_data["namespace"] == "NR-seq"
+        assert gen_data["pconfig"] == gen_data["headers"]
+        assert all(isinstance(v, dict) for v in gen_data["pconfig"].values())
         assert gen_data["data"]["S1"]["nrseq_fragments"] == 2
         assert gen_data["data"]["S1"]["masked_snps"] == 2
         assert abs(gen_data["data"]["S1"]["tc_rate_pct"] - 10.0) < 1e-4

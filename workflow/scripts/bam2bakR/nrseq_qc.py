@@ -224,10 +224,15 @@ def generate_nrseq_multiqc(
         "hidden": True,
     }
 
+    # MultiQC <1.25 reads generalstats column configs from `pconfig` (expecting a
+    # `{col_id: {...}}` dict and top-level `namespace`), whereas MultiQC >=1.25
+    # checks `headers` first and falls back to `pconfig`. Providing both with
+    # top-level `namespace` keeps all MultiQC 1.x versions compatible.
     general_payload = {
         "id": "nrseq_general_stats",
         "plot_type": "generalstats",
-        "pconfig": {"namespace": "NR-seq"},
+        "namespace": "NR-seq",
+        "pconfig": headers,
         "headers": headers,
         "data": general_data,
     }
@@ -255,7 +260,12 @@ def generate_nrseq_multiqc(
     }
     spectrum_payload = {
         "id": "nrseq_substitution_spectrum",
-        "section_name": "NR-seq: 12-Base Substitution Spectrum",
+        "parent_id": "nrseq_qc",
+        "parent_name": "NR-seq Quality Control",
+        "parent_description": (
+            "Nucleotide-recoding substitution rates and per-fragment mutation count distributions."
+        ),
+        "section_name": "12-Base Substitution Spectrum",
         "description": (
             "Raw base-substitution rates (% of mutable reference nucleotide) across all 12 "
             "channels after anomaly/SNP and indel-flank masking."
@@ -285,7 +295,9 @@ def generate_nrseq_multiqc(
     }
     hist_payload = {
         "id": "nrseq_read_mutation_counts",
-        "section_name": f"NR-seq: Per-Fragment {primary_mt} Mutation Distribution",
+        "parent_id": "nrseq_qc",
+        "parent_name": "NR-seq Quality Control",
+        "section_name": f"Per-Fragment {primary_mt} Mutation Distribution",
         "description": (
             f"Distribution of aligned fragments stratified by number of {primary_mt} "
             "mutations (use Percentages toggle to compare labeling efficiency across depths)."
