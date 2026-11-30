@@ -232,33 +232,58 @@ def validate_workflow_outputs(config_path, workdir="."):
             )
 
     tracks_dir = _wpath("results", "tracks")
+    track_format = str(cfg.get("track_format", "tdf")).strip().lower()
     if make_tracks:
+        want_tdf = track_format in ("tdf", "both")
+        want_bw = track_format in ("bigwig", "both")
         for s_name in samp_names:
             for mut in mut_cols:
                 for level in range(6):
                     for strand in ("pos", "min"):
-                        tdf = os.path.join(
-                            tracks_dir, f"{s_name}.{mut}.{level}.{strand}.tdf"
-                        )
-                        assert os.path.isfile(tdf) and os.path.getsize(tdf) > 0, (
-                            f"Missing or empty TDF track: {tdf}"
-                        )
+                        if want_tdf:
+                            tdf = os.path.join(
+                                tracks_dir, f"{s_name}.{mut}.{level}.{strand}.tdf"
+                            )
+                            assert os.path.isfile(tdf) and os.path.getsize(tdf) > 0, (
+                                f"Missing or empty TDF track: {tdf}"
+                            )
+                        if want_bw:
+                            bw = os.path.join(
+                                tracks_dir, f"{s_name}.{mut}.{level}.{strand}.bw"
+                            )
+                            assert os.path.isfile(bw) and os.path.getsize(bw) > 0, (
+                                f"Missing or empty BigWig track: {bw}"
+                            )
+        if want_bw:
+            session_xml = os.path.join(tracks_dir, "igv_session.xml")
+            assert os.path.isfile(session_xml) and os.path.getsize(session_xml) > 0, (
+                f"Missing IGV session XML: {session_xml}"
+            )
     else:
         assert not os.path.exists(tracks_dir), (
             f"Unexpected tracks directory when make_tracks=False: {tracks_dir}"
         )
 
-    if not bam2bakr:
-        mqc = _wpath("results", "multiqc", "multiqc_report.html")
-        assert os.path.isfile(mqc) and os.path.getsize(mqc) > 0, (
-            f"Missing MultiQC report: {mqc}"
+    mqc = _wpath("results", "multiqc", "multiqc_report.html")
+    assert os.path.isfile(mqc) and os.path.getsize(mqc) > 0, (
+        f"Missing MultiQC report: {mqc}"
+    )
+    for mqc_custom in (
+        "nrseq_general_stats_mqc.yaml",
+        "nrseq_mut_spectrum_mqc.yaml",
+        "nrseq_read_muts_mqc.yaml",
+    ):
+        custom_path = _wpath("results", "nrseq_qc", mqc_custom)
+        assert os.path.isfile(custom_path) and os.path.getsize(custom_path) > 0, (
+            f"Missing NR-seq MultiQC custom content file: {custom_path}"
         )
-        if aligner == "star" and run_rsem:
-            for s_name in samp_names:
-                iso = _wpath("results", "rsem", f"{s_name}.isoforms.results")
-                assert os.path.isfile(iso) and os.path.getsize(iso) > 0, (
-                    f"Missing RSEM isoforms output: {iso}"
-                )
+
+    if not bam2bakr and aligner == "star" and run_rsem:
+        for s_name in samp_names:
+            iso = _wpath("results", "rsem", f"{s_name}.isoforms.results")
+            assert os.path.isfile(iso) and os.path.getsize(iso) > 0, (
+                f"Missing RSEM isoforms output: {iso}"
+            )
 
     if cfg.get("features", {}).get("exonic_bins", False):
         flat_gtf = _wpath(str(cfg.get("flat_annotation", "data/annotation/flat.gtf")))
@@ -357,6 +382,7 @@ def _run_self_test(configs_dir):
     with tempfile.TemporaryDirectory(prefix="wf_val_test_") as tmp_dir:
         os.makedirs(os.path.join(tmp_dir, "results", "cB"), exist_ok=True)
         os.makedirs(os.path.join(tmp_dir, "results", "multiqc"), exist_ok=True)
+        os.makedirs(os.path.join(tmp_dir, "results", "nrseq_qc"), exist_ok=True)
         os.makedirs(os.path.join(tmp_dir, "results", "snps"), exist_ok=True)
         os.makedirs(os.path.join(tmp_dir, "logs", "sort_coord_bam"), exist_ok=True)
         os.makedirs(os.path.join(tmp_dir, "data", "annotation"), exist_ok=True)
@@ -421,6 +447,18 @@ def _run_self_test(configs_dir):
             encoding="utf-8",
         ) as fh:
             fh.write("<html>ok</html>\n")
+
+        for mqc_custom in (
+            "nrseq_general_stats_mqc.yaml",
+            "nrseq_mut_spectrum_mqc.yaml",
+            "nrseq_read_muts_mqc.yaml",
+        ):
+            with open(
+                os.path.join(tmp_dir, "results", "nrseq_qc", mqc_custom),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write("{}\n")
 
         with open(
             os.path.join(tmp_dir, "data", "annotation", "flat.gtf"),
@@ -488,6 +526,15 @@ def _run_self_test(configs_dir):
             )
         # 204 - 200 = 4 (<=5 bp merged), leaving single intron 250..401 -> (249, 400)
         assert ss_mod.extract_splice_sites(syn_gz) == [("chr1", 249, 400, "+")]
+
+        # Run NR-seq upgrade unit tests (quality_first, min_end_distance, BigWigs/XML, MultiQC, UMIs)
+        upg_script = os.path.join(
+            test_root, "scripts", "test_nrseq_upgrades.py"
+        )
+        upg_spec = importlib.util.spec_from_file_location("test_nrseq_upgrades", upg_script)
+        upg_mod = importlib.util.module_from_spec(upg_spec)
+        upg_spec.loader.exec_module(upg_mod)
+        upg_mod.run_all()
 
     print("check_workflow_output.py self-tests passed.", flush=True)
 

@@ -405,6 +405,7 @@ def _process_read_group(
     strand_check,
     min_qual,
     min_dist,
+    overlap_mode,
     indel_flank,
     snp_by_chrom,
     mut_pos,
@@ -426,6 +427,8 @@ def _process_read_group(
     if rname is None:
         return
 
+    eff_min_dist = max(0, min_dist)
+    prefer_quality = overlap_mode == "quality_first"
     MDstore = {}
     indel_masked_rpos = set()
     has_sj = False
@@ -492,9 +495,11 @@ def _process_read_group(
         for qpos, rpos, rbase in aligned_pairs:
             if bad_qpos is not None and qpos in bad_qpos:
                 continue
+            if rbase is None:
+                continue
             rel_q = qpos - q_start
-            left_d = rel_q + 1
-            right_d = q_len - rel_q
+            left_d = rel_q
+            right_d = (q_len - 1) - rel_q
             end_dist = left_d if left_d <= right_d else right_d
 
             if is_rev_orient:
@@ -502,7 +507,7 @@ def _process_read_group(
             else:
                 ref_b = rbase if rbase in VALID_REF_BASES else ("N" if rbase.isupper() else "n")
 
-            mate_md[rpos] = (ref_b, seq[qpos], quals[qpos], end_dist)
+            mate_md[rpos] = (ref_b, seq[qpos].upper(), int(quals[qpos]), end_dist)
 
         if not MDstore:
             MDstore = mate_md
@@ -512,16 +517,29 @@ def _process_read_group(
                 if prev is None:
                     MDstore[pos] = data
                 else:
-                    prev_ref, _, prev_q, _ = prev
-                    cur_ref, _, cur_q, _ = data
+                    prev_ref, _, prev_q, prev_ed = prev
+                    cur_ref, _, cur_q, cur_ed = data
                     prev_mut = prev_ref.islower()
                     cur_mut = cur_ref.islower()
-                    if (
-                        (prev_q < cur_q and prev_mut == cur_mut)
-                        or (prev_q < cur_q and prev_mut and not cur_mut and prev_q + 33 <= min_qual)
-                        or (cur_mut and not prev_mut and cur_q + 33 > min_qual)
-                    ):
-                        MDstore[pos] = data
+                    if prefer_quality:
+                        prev_ok = ((prev_q + 33) > min_qual) and (prev_ed >= eff_min_dist)
+                        cur_ok = ((cur_q + 33) > min_qual) and (cur_ed >= eff_min_dist)
+                        if (cur_ok, cur_q, cur_ed, not cur_mut) > (
+                            prev_ok,
+                            prev_q,
+                            prev_ed,
+                            not prev_mut,
+                        ):
+                            MDstore[pos] = data
+                    else:
+                        prev_ok = ((prev_q + 33) > min_qual) and (prev_ed >= eff_min_dist)
+                        cur_ok = ((cur_q + 33) > min_qual) and (cur_ed >= eff_min_dist)
+                        if (
+                            (prev_q < cur_q and prev_mut == cur_mut)
+                            or (prev_q < cur_q and prev_mut and not cur_mut and not prev_ok)
+                            or (cur_mut and not prev_mut and cur_ok)
+                        ):
+                            MDstore[pos] = data
 
     if indel_masked_rpos:
         for pos in indel_masked_rpos:
@@ -543,19 +561,21 @@ def _process_read_group(
         if chrom_snps is not None and pos in chrom_snps:
             continue
 
-        qual_ok = (qual + 33) > min_qual
+        passes = ((qual + 33) > min_qual) and (end_dist >= eff_min_dist)
+        if not passes:
+            continue
+
         ref_upper = ref_b.upper()
         is_mut = ref_b.islower()
 
-        if qual_ok:
-            if ref_upper == "T":
-                nT += 1
-            elif ref_upper == "A":
-                nA += 1
-            elif ref_upper == "C":
-                nC += 1
-            elif ref_upper == "G":
-                nG += 1
+        if ref_upper == "T":
+            nT += 1
+        elif ref_upper == "A":
+            nA += 1
+        elif ref_upper == "C":
+            nC += 1
+        elif ref_upper == "G":
+            nG += 1
 
         if muts_rds and ref_upper in base_set:
             fkey = f"{rname}:{pos}"
@@ -568,7 +588,7 @@ def _process_read_group(
             if is_mut and (ref_upper + read_b) in mut_type_set:
                 entry[1] += 1
 
-        if mut_pos and qual_ok and ref_upper in base_to_muttypes:
+        if mut_pos and ref_upper in base_to_muttypes:
             for mt in base_to_muttypes[ref_upper]:
                 ckey = (rname, pos + 1, mt)
                 centry = cU.get(ckey)
@@ -577,7 +597,7 @@ def _process_read_group(
                 else:
                     centry[0] += 1
 
-        if is_mut and qual_ok and (end_dist + 33) > min_dist:
+        if is_mut:
             mtype = ref_upper + read_b
             if mtype in muts:
                 muts[mtype] += 1
@@ -627,6 +647,7 @@ def _run_chunk_worker(task):
     strand_check = cfg["strand_check"]
     min_qual = cfg["min_qual"]
     min_dist = cfg["min_dist"]
+    overlap_mode = cfg["overlap_mode"]
     indel_flank = cfg["indel_flank"]
     snp_by_chrom = cfg["snp_by_chrom"]
     mut_pos = cfg["mut_pos"]
@@ -719,6 +740,7 @@ def _run_chunk_worker(task):
                         strand_check,
                         min_qual,
                         min_dist,
+                        overlap_mode,
                         indel_flank,
                         snp_by_chrom,
                         mut_pos,
@@ -752,6 +774,7 @@ def _run_chunk_worker(task):
                     strand_check,
                     min_qual,
                     min_dist,
+                    overlap_mode,
                     indel_flank,
                     snp_by_chrom,
                     mut_pos,
@@ -807,8 +830,15 @@ def parse_args():
         help="Sequencing read layout: PE or SE (default: PE)",
     )
     parser.add_argument(
-        "--minDist", default=-1, type=int, metavar="<int>",
-        help="Base distance from read-end filter (default: -1)",
+        "--minDist", default=0, type=int, metavar="<int>",
+        help="Minimum base distance from either aligned read end (default: 0)",
+    )
+    parser.add_argument(
+        "--overlapMode",
+        default="quality_first",
+        type=str,
+        choices=["quality_first", "prefer_mutant"],
+        help="Overlapping mate tie-breaking mode (default: quality_first)",
     )
     parser.add_argument(
         "--minQual", default=40, type=int, metavar="<int>",
@@ -894,6 +924,7 @@ def main():
             "strand_check": args.strandedness == "F",
             "min_qual": args.minQual,
             "min_dist": args.minDist,
+            "overlap_mode": args.overlapMode,
             "indel_flank": args.indelFlank,
             "snp_by_chrom": snp_by_chrom,
             "mut_pos": args.mutPos,

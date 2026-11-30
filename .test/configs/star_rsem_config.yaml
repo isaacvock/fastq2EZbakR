@@ -43,9 +43,11 @@ use_exons_only: True
 skip_trimming: True
 flat_annotation: "data/annotation/flat.gtf"
 minqual: 62
-WSL: False
+min_end_distance: 0
+mut_overlap_mode: "quality_first"
 mutpos: False
 make_tracks: True
+track_format: "both"
 run_rsem: True
 tec_mode: "auto"
 tec_end_overhang: 2
@@ -58,7 +60,6 @@ cluster_fxn: 0.0
 extension: 0
 coverage_cutoff: 25
 bedtools_cluster_distance: 100
-deeptools_params: ""
 
 fc_genes_extra: "--nonOverlap 0"
 fc_exons_extra: "--nonOverlap 0"

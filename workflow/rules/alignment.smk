@@ -3,26 +3,6 @@
 ######################################################################################
 
 
-# Make modified annotation if necessary
-# For "regressing out" pre-mRNA signal
-rule modify_annotation:
-    input:
-        gtf=config["annotation"],
-    output:
-        mod_gtf="results/modify_annotation/modified_annotation.gtf",
-    params:
-        rscript=workflow.source_path("../scripts/alignment/modify_annotation.R"),
-    threads: 1
-    conda:
-        "../envs/modify.yaml"
-    log:
-        "logs/modify_annotation/modify_annotation.log",
-    shell:
-        """
-        Rscript {params.rscript:q} -g {input.gtf:q} -o {output.mod_gtf:q} 1> {log:q} 2>&1
-        """
-
-
 if config["aligner"] == "star":
     if make_index:
 
@@ -30,17 +10,17 @@ if config["aligner"] == "star":
         rule index:
             input:
                 fasta=config["genome"],
-                gtf=AandQ_ANNOTATION,
+                gtf=config["annotation"],
             output:
                 outdir=directory(config["indices"]),
                 outfile=star_indices,
-            params:
-                extra=config["star_index_params"],
             log:
                 "logs/index/star_index_genome.log",
             conda:
                 "../envs/star.yaml"
             threads: 24
+            params:
+                extra=config["star_index_params"],
             script:
                 "../scripts/alignment/star-index.py"
 
@@ -61,6 +41,9 @@ if config["aligner"] == "star":
                 aln_tx="results/align/{sample}-Aligned.toTranscriptome.out.bam",
             log:
                 "logs/align/{sample}_star.log",
+            conda:
+                "../envs/star.yaml"
+            threads: 24
             params:
                 reads_per_gene=lambda wc: "GeneCounts" in STAR_EXTRA,
                 chim_junc=lambda wc: "--chimOutType Junctions" in STAR_EXTRA,
@@ -68,9 +51,6 @@ if config["aligner"] == "star":
                 extra=STAR_EXTRA,
                 out_reads_per_gene="results/align/{sample}-ReadsPerGene.out.tab",
                 out_chim_junc="results/align/{sample}-Chimeric.out.junction",
-            conda:
-                "../envs/star.yaml"
-            threads: 24
             script:
                 "../scripts/alignment/star-align.py"
 
@@ -89,6 +69,9 @@ if config["aligner"] == "star":
                 aln_tx="results/align/{sample}-Aligned.toTranscriptome.out.bam",
             log:
                 "logs/align/{sample}_star.log",
+            conda:
+                "../envs/star.yaml"
+            threads: 24
             params:
                 reads_per_gene=lambda wc: "GeneCounts" in STAR_EXTRA,
                 chim_junc=lambda wc: "--chimOutType Junctions" in STAR_EXTRA,
@@ -96,9 +79,6 @@ if config["aligner"] == "star":
                 extra=STAR_EXTRA,
                 out_reads_per_gene="results/align/{sample}-ReadsPerGene.out.tab",
                 out_chim_junc="results/align/{sample}-Chimeric.out.junction",
-            conda:
-                "../envs/star.yaml"
-            threads: 24
             script:
                 "../scripts/alignment/star-align.py"
 
@@ -149,15 +129,15 @@ if config["aligner"] == "hisat2":
                     exons="results/get_exons/exons.exon",
                 output:
                     directory(config["indices"]),
+                log:
+                    "logs/index/hisat2_index.log",
+                threads: 20
                 params:
                     prefix=HISAT2_BASE,
                     extra="{} {}".format(
                         "--ss results/get_ss/splice_sites.ss --exon results/get_exons/exons.exon",
                         config["hisat2_index_params"],
                     ),
-                log:
-                    "logs/index/hisat2_index.log",
-                threads: 20
                 wrapper:
                     "v2.6.0/bio/hisat2/index"
 
@@ -169,12 +149,12 @@ if config["aligner"] == "hisat2":
                     fasta=config["genome"],
                 output:
                     directory(config["indices"]),
-                params:
-                    prefix=HISAT2_BASE,
-                    extra=config["hisat2_index_params"],
                 log:
                     "logs/index/hisat2_index.log",
                 threads: 20
+                params:
+                    prefix=HISAT2_BASE,
+                    extra=config["hisat2_index_params"],
                 wrapper:
                     "v2.6.0/bio/hisat2/index"
 
@@ -187,9 +167,9 @@ if config["aligner"] == "hisat2":
             "results/align/{sample}.bam",
         log:
             "logs/align/{sample}_hisat2.log",
+        threads: 20
         params:
             extra="{} {}".format(HISAT2_STRANDEDNESS, config["hisat2_align_params"]),
-        threads: 20
         wrapper:
             "v2.6.0/bio/hisat2/align"
 
@@ -208,16 +188,16 @@ if config["aligner"] == "hisat3n":
                 fasta=config["genome"],
             output:
                 outdir=directory(config["indices"]),
-            params:
-                prefix=HISAT3N_BASE,
-                base_change=HISAT3N_BASE_CHANGE,
-                repeat_flag=HISAT3N_REPEAT_FLAG,
-                extra=config["hisat3n_index_params"],
             log:
                 "logs/index/hisat3n_index.log",
             conda:
                 "../envs/hisat3n.yaml"
             threads: 20
+            params:
+                prefix=HISAT3N_BASE,
+                base_change=HISAT3N_BASE_CHANGE,
+                repeat_flag=HISAT3N_REPEAT_FLAG,
+                extra=config["hisat3n_index_params"],
             shell:
                 """
                 mkdir -p {output.outdir:q}
@@ -232,15 +212,15 @@ if config["aligner"] == "hisat3n":
                 annotation=config["annotation"],
             output:
                 "results/get_ss/splice_sites.ss",
-            params:
-                pythonscript=workflow.source_path(
-                    "../scripts/alignment/extract_splice_sites.py"
-                ),
             log:
                 "logs/get_ss/ss.log",
             conda:
                 "../envs/hisat3n.yaml"
             threads: 1
+            params:
+                pythonscript=workflow.source_path(
+                    "../scripts/alignment/extract_splice_sites.py"
+                ),
             shell:
                 """
                 python {params.pythonscript:q} {input.annotation:q} 1> {output:q} 2> {log:q}
@@ -259,13 +239,13 @@ if config["aligner"] == "hisat3n":
                     summary="results/align/{sample}_summary.txt",
                 log:
                     "logs/align/{sample}_hisat3n.log",
+                conda:
+                    "../envs/hisat3n.yaml"
+                threads: 20
                 params:
                     prefix=HISAT3N_BASE,
                     base_change=HISAT3N_BASE_CHANGE,
                     extra=HISAT3N_ALIGN_EXTRA,
-                conda:
-                    "../envs/hisat3n.yaml"
-                threads: 20
                 shell:
                     """
                     hisat-3n --index {params.prefix:q} \
@@ -292,13 +272,13 @@ if config["aligner"] == "hisat3n":
                     summary="results/align/{sample}_summary.txt",
                 log:
                     "logs/align/{sample}_hisat3n.log",
+                conda:
+                    "../envs/hisat3n.yaml"
+                threads: 20
                 params:
                     prefix=HISAT3N_BASE,
                     base_change=HISAT3N_BASE_CHANGE,
                     extra=HISAT3N_ALIGN_EXTRA,
-                conda:
-                    "../envs/hisat3n.yaml"
-                threads: 20
                 shell:
                     """
                     hisat-3n --index {params.prefix:q} \
@@ -325,13 +305,13 @@ if config["aligner"] == "hisat3n":
                     summary="results/align/{sample}_summary.txt",
                 log:
                     "logs/align/{sample}_hisat3n.log",
+                conda:
+                    "../envs/hisat3n.yaml"
+                threads: 20
                 params:
                     prefix=HISAT3N_BASE,
                     base_change=HISAT3N_BASE_CHANGE,
                     extra=HISAT3N_ALIGN_EXTRA,
-                conda:
-                    "../envs/hisat3n.yaml"
-                threads: 20
                 shell:
                     """
                     hisat-3n --index {params.prefix:q} \
@@ -356,13 +336,13 @@ if config["aligner"] == "hisat3n":
                     summary="results/align/{sample}_summary.txt",
                 log:
                     "logs/align/{sample}_hisat3n.log",
+                conda:
+                    "../envs/hisat3n.yaml"
+                threads: 20
                 params:
                     prefix=HISAT3N_BASE,
                     base_change=HISAT3N_BASE_CHANGE,
                     extra=HISAT3N_ALIGN_EXTRA,
-                conda:
-                    "../envs/hisat3n.yaml"
-                threads: 20
                 shell:
                     """
                     hisat-3n --index {params.prefix:q} \

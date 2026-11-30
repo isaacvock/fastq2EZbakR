@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Unit tests for fastq2EZbakR dev upgrades:
+- quality_first vs prefer_mutant mate-overlap tie-breaking
+- denominator-consistent min_end_distance across read counts and cU
+- single-pass BigWig + IGV session XML track builder (including skipped qnames)
+- custom NR-seq MultiQC report generator
+- QNAME UMI -> RX BAM tagger
+"""
+
+import csv
+import gzip
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+import pyBigWig
+import pysam
+
+
+REPO_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+
+
+def _load_script(mod_name, rel_path):
+    full_path = os.path.join(REPO_ROOT, rel_path)
+    spec = importlib.util.spec_from_file_location(mod_name, full_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+mut_call = _load_script(
+    "mut_call", os.path.join("workflow", "scripts", "bam2bakR", "mut_call.py")
+)
+build_tracks = _load_script(
+    "build_mutation_tracks",
+    os.path.join("workflow", "scripts", "bam2bakR", "build_mutation_tracks.py"),
+)
+nrseq_qc = _load_script(
+    "nrseq_qc", os.path.join("workflow", "scripts", "bam2bakR", "nrseq_qc.py")
+)
+qname_umi = _load_script(
+    "qname_umi_to_rx",
+    os.path.join("workflow", "scripts", "preprocess", "qname_umi_to_rx.py"),
+)
+
+
+def _make_seg(
+    qname,
+    seq,
+    start_0,
+    md,
+    flag=0,
+    cigar=None,
+    quals=None,
+):
+    seg = pysam.AlignedSegment()
+    seg.query_name = qname
+    seg.query_sequence = seq
+    seg.flag = flag
+    seg.reference_id = 0
+    seg.reference_start = start_0
+    seg.mapping_quality = 255
+    seg.cigarstring = cigar or f"{len(seq)}M"
+    seg.query_qualities = pysam.qualitystring_to_array(
+        "".join(chr(q + 33) for q in (quals or [37] * len(seq)))
+    )
+    seg.set_tag("MD", md, value_type="Z")
+    return seg
+
+
+def _write_qname_bam(path, chrom, chrom_len, records):
+    header = {"HD": {"VN": "1.6", "SO": "queryname"}, "SQ": [{"SN": chrom, "LN": chrom_len}]}
+    with pysam.AlignmentFile(path, "wb", header=header) as out_sf:
+        for rec in records:
+            out_sf.write(rec)
+
+
+def test_quality_first_and_min_end_distance():
+    with tempfile.TemporaryDirectory(prefix="nrseq_unit_") as tmp:
+        bam_path = os.path.join(tmp, "pairs.bam")
+        # Forward-stranded PE pair (`--strandedness F`):
+        # R1 (flag 99: paired, proper, mate_rev, read1) maps + at 0..19 on all-T reference:
+        #   pos 10 has reference 'T' with high quality Q40.
+        #   pos 1 has T->C mutation near read 5' end (end_dist = 1) with Q40.
+        # R2 (flag 147: paired, proper, is_rev, read2) maps - at 0..19 (also + RNA sense):
+        #   pos 10 has T->C error with lower quality Q32 (32 + 33 = 65 > minQual 62).
+        r1_seq = list("T" * 20)
+        r1_seq[1] = "C"
+        r1_md = "1T18"
+        r1_quals = [40] * 20
+
+        r2_seq = list("T" * 20)
+        r2_seq[10] = "C"
+        r2_md = "10T9"
+        r2_quals = [32] * 20
+
+        recs = [
+            _make_seg("frag1", "".join(r1_seq), 0, r1_md, flag=99, quals=r1_quals),
+            _make_seg("frag1", "".join(r2_seq), 0, r2_md, flag=147, quals=r2_quals),
+        ]
+        _write_qname_bam(bam_path, "chr1", 200, recs)
+
+        # 1) quality_first with minDist=0: pos 10 keeps R1's Q40 reference T (not R2's Q32 C);
+        #    pos 1 keeps R1's Q40 C -> TC=1, nT=20.
+        out_qf = os.path.join(tmp, "qf_counts.csv.gz")
+        cu_qf = os.path.join(tmp, "qf_cU.csv.gz")
+        subprocess.run(
+            [
+                sys.executable,
+                mut_call.__file__,
+                "-b",
+                bam_path,
+                "-o",
+                out_qf,
+                "--cUOutput",
+                cu_qf,
+                "--mutType",
+                "TC",
+                "--minQual",
+                "62",
+                "--minDist",
+                "0",
+                "--overlapMode",
+                "quality_first",
+                "--strandedness",
+                "F",
+                "--mutPos",
+            ],
+            check=True,
+        )
+        with gzip.open(out_qf, "rt", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 1
+        assert int(rows[0]["nT"]) == 20
+        assert int(rows[0]["TC"]) == 1
+
+        # 2) prefer_mutant legacy mode: pos 10 promotes R2's Q32 C over R1's Q40 T -> TC=2, nT=20
+        out_pm = os.path.join(tmp, "pm_counts.csv.gz")
+        subprocess.run(
+            [
+                sys.executable,
+                mut_call.__file__,
+                "-b",
+                bam_path,
+                "-o",
+                out_pm,
+                "--mutType",
+                "TC",
+                "--minQual",
+                "62",
+                "--minDist",
+                "0",
+                "--overlapMode",
+                "prefer_mutant",
+                "--strandedness",
+                "F",
+            ],
+            check=True,
+        )
+        with gzip.open(out_pm, "rt", encoding="utf-8") as fh:
+            rows_pm = list(csv.DictReader(fh))
+        assert int(rows_pm[0]["nT"]) == 20
+        assert int(rows_pm[0]["TC"]) == 2
+
+        # 3) minDist=5 masks 5 bases on EACH end of the 20-bp read (leaving 10 interior bases 5..14):
+        #    BOTH nT denominator (20 -> 10) AND pos-1 TC mutation (1 -> 0) AND cU sites are masked!
+        out_md5 = os.path.join(tmp, "md5_counts.csv.gz")
+        cu_md5 = os.path.join(tmp, "md5_cU.csv.gz")
+        subprocess.run(
+            [
+                sys.executable,
+                mut_call.__file__,
+                "-b",
+                bam_path,
+                "-o",
+                out_md5,
+                "--cUOutput",
+                cu_md5,
+                "--mutType",
+                "TC",
+                "--minQual",
+                "62",
+                "--minDist",
+                "5",
+                "--overlapMode",
+                "quality_first",
+                "--strandedness",
+                "F",
+                "--mutPos",
+            ],
+            check=True,
+        )
+        with gzip.open(out_md5, "rt", encoding="utf-8") as fh:
+            rows_md5 = list(csv.DictReader(fh))
+        assert int(rows_md5[0]["nT"]) == 10
+        assert int(rows_md5[0]["TC"]) == 0
+
+        with gzip.open(cu_md5, "rt", encoding="utf-8") as fh:
+            cu_rows = list(csv.DictReader(fh))
+        assert len(cu_rows) == 10
+        assert {int(r["gloc"]) for r in cu_rows} == set(range(6, 16))
+
+
+def test_tracks_bigwig_igv_session_and_nrseq_qc():
+    with tempfile.TemporaryDirectory(prefix="nrseq_trk_") as tmp:
+        bam_path = os.path.join(tmp, "samp.s.bam")
+        # Include an indel-only read ('skip_me') so mut_call skips emitting it,
+        # verifying lockstep skipped-qname handling in build_mutation_tracks.py!
+        recs = [
+            _make_seg("r_0mut", "T" * 10, 10, "10", flag=16),  # reverse lib -> + RNA sense
+            _make_seg("r_2mut", "CCTTTTTTTT", 10, "0T0T8", flag=16),
+            _make_seg("r_skip", "TTTT", 50, "3", flag=16, cigar="2M1I1M"),  # all within indelFlank=3
+        ]
+        _write_qname_bam(bam_path, "chr1", 200, recs)
+
+        counts_gz = os.path.join(tmp, "samp_counts.csv.gz")
+        mut_call.main_args = [
+            "-b",
+            bam_path,
+            "-o",
+            counts_gz,
+            "--mutType",
+            "TC",
+            "--minQual",
+            "40",
+            "--strandedness",
+            "R",
+        ]
+        subprocess.run([sys.executable, mut_call.__file__, *mut_call.main_args], check=True)
+
+        scale_path = os.path.join(tmp, "scale")
+        with open(scale_path, "w", encoding="utf-8") as fh:
+            fh.write("S1 2.5\n")
+
+        tracks_dir = os.path.join(tmp, "tracks")
+        build_tracks.main(
+            [
+                "--bam",
+                bam_path,
+                "--counts",
+                counts_gz,
+                "--sample",
+                "S1",
+                "--mut-types",
+                "TC",
+                "--strand",
+                "R",
+                "--format",
+                "bigwig",
+                "--out-dir",
+                tracks_dir,
+                "--scale",
+                scale_path,
+                "--normalize",
+                "True",
+            ]
+        )
+
+        # Verify BigWig values at 10..20: ge0 has 2 reads * 2.5 = 5.0; ge2 has 1 read * 2.5 = 2.5; ge3 has 0
+        with pyBigWig.open(os.path.join(tracks_dir, "S1.TC.0.pos.bw")) as bw0:
+            assert bw0.values("chr1", 10, 20) == [5.0] * 10
+        with pyBigWig.open(os.path.join(tracks_dir, "S1.TC.2.pos.bw")) as bw2:
+            assert bw2.values("chr1", 10, 20) == [2.5] * 10
+        with pyBigWig.open(os.path.join(tracks_dir, "S1.TC.3.pos.bw")) as bw3:
+            vals3 = bw3.values("chr1", 10, 20)
+            assert all(v is None or v == 0.0 or v != v for v in vals3)
+
+        xml_path = os.path.join(tracks_dir, "igv_session.xml")
+        build_tracks.main(
+            [
+                "--write-igv-session",
+                xml_path,
+                "--samples",
+                "S1",
+                "--mut-types",
+                "TC",
+                "--genome-id",
+                "hg38",
+            ]
+        )
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+        merged_tracks = [
+            el
+            for el in root.iter("Track")
+            if el.attrib.get("clazz") == "org.broad.igv.track.MergedTrack"
+        ]
+        assert len(merged_tracks) == 2  # pos and min
+
+        # Verify NR-seq MultiQC custom content files
+        snp_path = os.path.join(tmp, "snp.txt")
+        with open(snp_path, "w", encoding="utf-8") as fh:
+            fh.write("T:C:chr1:100\nA:G:chr1:100\nT:C:chr1:150\n")
+
+        g_out = os.path.join(tmp, "gen_mqc.yaml")
+        s_out = os.path.join(tmp, "spec_mqc.yaml")
+        h_out = os.path.join(tmp, "hist_mqc.yaml")
+        nrseq_qc.main(
+            [
+                "--samples",
+                "S1",
+                "--counts",
+                counts_gz,
+                "--mut-types",
+                "TC",
+                "--snps",
+                snp_path,
+                "--out-general",
+                g_out,
+                "--out-spectrum",
+                s_out,
+                "--out-hist",
+                h_out,
+            ]
+        )
+        gen_data = json.load(open(g_out, "r", encoding="utf-8"))
+        assert gen_data["data"]["S1"]["nrseq_fragments"] == 2
+        assert gen_data["data"]["S1"]["masked_snps"] == 2
+        assert abs(gen_data["data"]["S1"]["tc_rate_pct"] - 10.0) < 1e-4
+
+        # Verify QNAME UMI -> RX tagger
+        umi_in = os.path.join(tmp, "umi_in.bam")
+        umi_out = os.path.join(tmp, "umi_out.bam")
+        _write_qname_bam(
+            umi_in,
+            "chr1",
+            200,
+            [_make_seg("readA_ACGTACGT", "TTTTTTTTTT", 10, "10")],
+        )
+        assert qname_umi.tag_bam_umis(umi_in, umi_out) == 1
+        with pysam.AlignmentFile(umi_out, "rb") as sf:
+            rec = next(sf)
+            assert rec.get_tag("RX") == "ACGTACGT"
+
+
+def run_all():
+    test_quality_first_and_min_end_distance()
+    test_tracks_bigwig_igv_session_and_nrseq_qc()
+    print("test_nrseq_upgrades.py: all tests passed.", flush=True)
+
+
+if __name__ == "__main__":
+    run_all()

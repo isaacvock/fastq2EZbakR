@@ -1,97 +1,136 @@
-### BAM FILTERING, MUTATION COUNTING, MERGING, AND TRACK GENERATION
+### BAM FILTERING, UMI DEDUPLICATION, MUTATION COUNTING, MERGING, AND TRACKS
 
-if config.get("bam2bakr", False):
-    if config.get("remove_tags", False):
+if UMI_ENABLED:
 
-        # Remove tags from bam files if requested
-        rule remove_tags:
-            input:
-                input_bam=get_input_bams,
-            output:
-                output_bam=temp("results/remove_tags/{sample}_no_jI_jM.bam"),
-            log:
-                "logs/remove_tags/{sample}.log",
-            conda:
-                "../envs/full.yaml"
-            script:
-                "../scripts/bam2bakR/remove_tags.py"
+    rule prepare_umi_bam:
+        input:
+            get_input_bams
+            if config.get("bam2bakr", False)
+            else "results/align/{sample}.bam",
+        output:
+            bam=temp("results/umi_pre_dedup/{sample}.bam"),
+            bai=temp("results/umi_pre_dedup/{sample}.bam.bai"),
+        log:
+            "logs/prepare_umi_bam/{sample}.log",
+        conda:
+            "../envs/umi_tools.yaml"
+        threads: 8
+        params:
+            shellscript=workflow.source_path("../scripts/bam2bakR/sort_filter.sh"),
+            tagscript=workflow.source_path("../scripts/preprocess/qname_umi_to_rx.py"),
+            regex=UMI_QNAME_REGEX,
+        shell:
+            """
+            set -euo pipefail
+            mkdir -p $(dirname {output.bam:q}) $(dirname {log:q})
+            tmp_dir=$(mktemp -d)
+            trap 'rm -rf "$tmp_dir"' EXIT
+            bash {params.shellscript:q} {threads} {wildcards.sample:q} {input:q} "$tmp_dir/qname.bam" 1> {log:q} 2>&1
+            samtools sort -@ {threads} -o "$tmp_dir/coord.bam" "$tmp_dir/qname.bam" 1>> {log:q} 2>&1
+            python {params.tagscript:q} \
+                --input "$tmp_dir/coord.bam" \
+                --output {output.bam:q} \
+                --regex {params.regex:q} \
+                --tag RX 1>> {log:q} 2>&1
+            samtools index -@ {threads} {output.bam:q} {output.bai:q} 1>> {log:q} 2>&1
+            """
 
-        # Filter out multi-mappers and queryname-sort reads once
-        rule sort_filter:
-            input:
-                "results/remove_tags/{sample}_no_jI_jM.bam",
-            output:
-                temp("results/sf_reads/{sample}.s.bam"),
-            log:
-                "logs/sort_filter/{sample}.log",
-            params:
-                shellscript=workflow.source_path("../scripts/bam2bakR/sort_filter.sh"),
-            threads: 8
-            conda:
-                "../envs/full.yaml"
-            shell:
-                """
-                bash {params.shellscript:q} {threads} {wildcards.sample:q} {input:q} {output:q} 1> {log:q} 2>&1
-                """
+    rule umi_dedup:
+        input:
+            bam="results/umi_pre_dedup/{sample}.bam",
+            bai="results/umi_pre_dedup/{sample}.bam.bai",
+        output:
+            bam=temp("results/coord_bam/{sample}.bam"),
+            bai=temp("results/coord_bam/{sample}.bam.bai"),
+            qnames=temp("results/umi_dedup/{sample}.qnames.txt"),
+            edit_distance="results/umi_dedup/{sample}_edit_distance.tsv",
+            per_umi="results/umi_dedup/{sample}_per_umi.tsv",
+            per_pos="results/umi_dedup/{sample}_per_umi_per_position.tsv",
+        log:
+            "logs/umi_dedup/{sample}.log",
+        conda:
+            "../envs/umi_tools.yaml"
+        threads: 4
+        params:
+            dedup_args=UMI_DEDUP_ARGS,
+            stats_prefix="results/umi_dedup/{sample}",
+        shell:
+            """
+            set -euo pipefail
+            mkdir -p $(dirname {output.bam:q}) $(dirname {output.edit_distance:q}) $(dirname {log:q})
+            if [ "$(samtools view -c {input.bam:q})" -eq 0 ]; then
+                cp {input.bam:q} {output.bam:q}
+                samtools index {output.bam:q} {output.bai:q} 1> {log:q} 2>&1
+                : > {output.qnames:q}
+                : > {output.edit_distance:q}
+                : > {output.per_umi:q}
+                : > {output.per_pos:q}
+            else
+                umi_tools dedup \
+                    --stdin={input.bam:q} \
+                    --stdout={output.bam:q} \
+                    {params.dedup_args} \
+                    --output-stats={params.stats_prefix:q} \
+                    --log={log:q}
+                samtools index -@ {threads} {output.bam:q} {output.bai:q} 1>> {log:q} 2>&1
+                samtools view -@ {threads} {output.bam:q} | cut -f1 | LC_ALL=C sort -u > {output.qnames:q}
+            fi
+            """
 
-    else:
-
-        # Filter out multi-mappers and queryname-sort reads once
-        rule sort_filter:
-            input:
-                get_input_bams,
-            output:
-                temp("results/sf_reads/{sample}.s.bam"),
-            log:
-                "logs/sort_filter/{sample}.log",
-            params:
-                shellscript=workflow.source_path("../scripts/bam2bakR/sort_filter.sh"),
-            threads: 8
-            conda:
-                "../envs/full.yaml"
-            shell:
-                """
-                bash {params.shellscript:q} {threads} {wildcards.sample:q} {input:q} {output:q} 1> {log:q} 2>&1
-                """
+    rule sort_filter:
+        input:
+            "results/coord_bam/{sample}.bam",
+        output:
+            temp("results/sf_reads/{sample}.s.bam"),
+        log:
+            "logs/sort_filter/{sample}.log",
+        conda:
+            "../envs/full.yaml"
+        threads: 8
+        shell:
+            """
+            samtools sort -@ {threads} -n -o {output:q} {input:q} 1> {log:q} 2>&1
+            """
 
 else:
 
     # Filter out multi-mappers and queryname-sort reads once
     rule sort_filter:
         input:
-            "results/align/{sample}.bam",
+            get_input_bams
+            if config.get("bam2bakr", False)
+            else "results/align/{sample}.bam",
         output:
             temp("results/sf_reads/{sample}.s.bam"),
         log:
             "logs/sort_filter/{sample}.log",
-        params:
-            shellscript=workflow.source_path("../scripts/bam2bakR/sort_filter.sh"),
-        threads: 8
         conda:
             "../envs/full.yaml"
+        threads: 8
+        params:
+            shellscript=workflow.source_path("../scripts/bam2bakR/sort_filter.sh"),
         shell:
             """
             bash {params.shellscript:q} {threads} {wildcards.sample:q} {input:q} {output:q} 1> {log:q} 2>&1
             """
 
-
-# Shared coordinate-sorted BAM produced on demand for call_snps, maketdf, and de novo 3'UTR calling
-rule sort_coord_bam:
-    input:
-        "results/sf_reads/{sample}.s.bam",
-    output:
-        bam=temp("results/coord_bam/{sample}.bam"),
-        bai=temp("results/coord_bam/{sample}.bam.bai"),
-    log:
-        "logs/sort_coord_bam/{sample}.log",
-    threads: 8
-    conda:
-        "../envs/full.yaml"
-    shell:
-        """
-        samtools sort -@ {threads} -o {output.bam:q} {input:q} 1> {log:q} 2>&1
-        samtools index -@ {threads} {output.bam:q} 1>> {log:q} 2>&1
-        """
+    # Shared coordinate-sorted BAM produced on demand for call_snps and de novo 3'UTR calling
+    rule sort_coord_bam:
+        input:
+            "results/sf_reads/{sample}.s.bam",
+        output:
+            bam=temp("results/coord_bam/{sample}.bam"),
+            bai=temp("results/coord_bam/{sample}.bam.bai"),
+        log:
+            "logs/sort_coord_bam/{sample}.log",
+        conda:
+            "../envs/full.yaml"
+        threads: 8
+        shell:
+            """
+            samtools sort -@ {threads} -o {output.bam:q} {input:q} 1> {log:q} 2>&1
+            samtools index -@ {threads} {output.bam:q} 1>> {log:q} 2>&1
+            """
 
 
 # Calculate normalization scale factor to be applied to tracks
@@ -104,13 +143,13 @@ if NORMALIZE:
             "results/normalization/scale",
         log:
             "logs/normalize/normalize.log",
+        conda:
+            "../envs/normalize.yaml"
         threads: 1
         params:
             rscript=workflow.source_path("../scripts/bam2bakR/normalize.R"),
             spikename=config["spikename"],
             extra=NORMALIZATION_EXTRA,
-        conda:
-            "../envs/normalize.yaml"
         shell:
             r"""
             Rscript {params.rscript:q} {params.extra} --output {output:q} --spikename {params.spikename} 1> {log:q} 2>&1
@@ -125,9 +164,9 @@ else:
             "results/normalization/scale",
         log:
             "logs/normalize/normalize.log",
-        threads: 1
         conda:
             "../envs/full.yaml"
+        threads: 1
         shell:
             """
             touch {output:q}
@@ -142,9 +181,9 @@ rule genome_index:
         get_index_name(),
     log:
         "logs/genome_index/genome-faidx.log",
-    threads: 1
     conda:
         "../envs/index.yaml"
+    threads: 1
     script:
         "../scripts/bam2bakR/genome-faidx.py"
 
@@ -158,16 +197,16 @@ if SNP_USE_DEPTH_CHECKPOINT:
         output:
             selected="results/snps/selected_samples.txt",
             depths="results/snps/sample_depths.tsv",
+        log:
+            "logs/select_snp_samples/select_snp_samples.log",
+        conda:
+            "../envs/full.yaml"
+        threads: 8
         params:
             pythonscript=workflow.source_path(
                 "../scripts/bam2bakR/select_snp_samples.py"
             ),
             max_samples=SNP_MAX_SAMPLES,
-        log:
-            "logs/select_snp_samples/select_snp_samples.log",
-        threads: 8
-        conda:
-            "../envs/full.yaml"
         shell:
             """
             python {params.pythonscript:q} \
@@ -188,6 +227,14 @@ if SNP_BAMS or SNP_USE_DEPTH_CHECKPOINT:
             fai=get_index_name(),
             bams=get_snp_bams if SNP_USE_DEPTH_CHECKPOINT else SNP_BAMS,
             bais=get_snp_bais if SNP_USE_DEPTH_CHECKPOINT else SNP_BAIS,
+        output:
+            txt="results/snps/snp.txt",
+            tsv="results/snps/snp_counts.tsv",
+        log:
+            "logs/call_snps/ctl_samps.log",
+        conda:
+            "../envs/full.yaml"
+        threads: 20
         params:
             pythonscript=workflow.source_path("../scripts/bam2bakR/call_snps.py"),
             minqual=config["minqual"],
@@ -197,14 +244,6 @@ if SNP_BAMS or SNP_USE_DEPTH_CHECKPOINT:
             err_rate=SNP_ERR_RATE,
             p_cutoff=config["snp_p_cutoff"],
             mpileup_extra_arg=SNP_MPILEUP_EXTRA_ARG,
-        output:
-            txt="results/snps/snp.txt",
-            tsv="results/snps/snp_counts.tsv",
-        log:
-            "logs/call_snps/ctl_samps.log",
-        threads: 20
-        conda:
-            "../envs/full.yaml"
         shell:
             """
             python {params.pythonscript:q} \
@@ -226,16 +265,16 @@ if SNP_BAMS or SNP_USE_DEPTH_CHECKPOINT:
 else:
 
     rule call_snps:
-        params:
-            pythonscript=workflow.source_path("../scripts/bam2bakR/call_snps.py"),
         output:
             txt="results/snps/snp.txt",
             tsv="results/snps/snp_counts.tsv",
         log:
             "logs/call_snps/ctl_samps.log",
-        threads: 1
         conda:
             "../envs/full.yaml"
+        threads: 1
+        params:
+            pythonscript=workflow.source_path("../scripts/bam2bakR/call_snps.py"),
         shell:
             """
             python {params.pythonscript:q} \
@@ -251,20 +290,22 @@ if config.get("mutpos", False):
         input:
             bam="results/sf_reads/{sample}.s.bam",
             snps="results/snps/snp.txt",
-        params:
-            format=FORMAT,
-            minqual=config["minqual"],
-            mut_tracks=config["mut_tracks"],
-            strand=STRAND,
-            pythonscript=workflow.source_path("../scripts/bam2bakR/mut_call.py"),
         output:
             counts=temp("results/counts/{sample}_counts.csv.gz"),
             cU=temp("results/counts/{sample}_cU.csv.gz"),
         log:
             "logs/cnt_muts/{sample}.log",
-        threads: 32
         conda:
             "../envs/full.yaml"
+        threads: 32
+        params:
+            format=FORMAT,
+            minqual=config["minqual"],
+            mindist=MIN_END_DISTANCE,
+            overlap_mode=MUT_OVERLAP_MODE,
+            mut_tracks=config["mut_tracks"],
+            strand=STRAND,
+            pythonscript=workflow.source_path("../scripts/bam2bakR/mut_call.py"),
         shell:
             """
             python {params.pythonscript:q} \
@@ -274,6 +315,8 @@ if config.get("mutpos", False):
                 -t {threads} \
                 --mutType {params.mut_tracks:q} \
                 --minQual {params.minqual} \
+                --minDist {params.mindist} \
+                --overlapMode {params.overlap_mode:q} \
                 --SNPs {input.snps:q} \
                 --strandedness {params.strand:q} \
                 --reads {params.format:q} \
@@ -286,19 +329,21 @@ else:
         input:
             bam="results/sf_reads/{sample}.s.bam",
             snps="results/snps/snp.txt",
-        params:
-            format=FORMAT,
-            minqual=config["minqual"],
-            mut_tracks=config["mut_tracks"],
-            strand=STRAND,
-            pythonscript=workflow.source_path("../scripts/bam2bakR/mut_call.py"),
         output:
             counts=temp("results/counts/{sample}_counts.csv.gz"),
         log:
             "logs/cnt_muts/{sample}.log",
-        threads: 32
         conda:
             "../envs/full.yaml"
+        threads: 32
+        params:
+            format=FORMAT,
+            minqual=config["minqual"],
+            mindist=MIN_END_DISTANCE,
+            overlap_mode=MUT_OVERLAP_MODE,
+            mut_tracks=config["mut_tracks"],
+            strand=STRAND,
+            pythonscript=workflow.source_path("../scripts/bam2bakR/mut_call.py"),
         shell:
             """
             python {params.pythonscript:q} \
@@ -307,6 +352,8 @@ else:
                 -t {threads} \
                 --mutType {params.mut_tracks:q} \
                 --minQual {params.minqual} \
+                --minDist {params.mindist} \
+                --overlapMode {params.overlap_mode:q} \
                 --SNPs {input.snps:q} \
                 --strandedness {params.strand:q} \
                 --reads {params.format:q} 1> {log:q} 2>&1
@@ -323,6 +370,11 @@ if config.get("final_output", {}).get("arrow", False):
             cBout=temp("results/merge_features_and_muts/{sample}_cB.csv"),
             cUPout=temp("results/merge_features_and_muts/{sample}_cUP.csv"),
             Arrowout="results/arrow_dataset/sample={sample}/part-0.parquet",
+        log:
+            "logs/merge_features_and_muts/{sample}.log",
+        conda:
+            "../envs/merge.yaml"
+        threads: 32
         params:
             genes_included=config.get("features").get("genes", True),
             exons_included=config.get("features").get("exons", True),
@@ -341,11 +393,6 @@ if config.get("final_output", {}).get("arrow", False):
             makecB=config.get("final_output").get("cB", True),
             makecUP=config.get("final_output").get("cUP", False),
             MaxMem=config.get("max_merge_mem", "8G"),
-        log:
-            "logs/merge_features_and_muts/{sample}.log",
-        threads: 32
-        conda:
-            "../envs/merge.yaml"
         shell:
             """
             Rscript {params.rscript:q} \
@@ -366,6 +413,11 @@ else:
         output:
             cBout=temp("results/merge_features_and_muts/{sample}_cB.csv"),
             cUPout=temp("results/merge_features_and_muts/{sample}_cUP.csv"),
+        log:
+            "logs/merge_features_and_muts/{sample}.log",
+        conda:
+            "../envs/merge.yaml"
+        threads: 32
         params:
             genes_included=config.get("features").get("genes", True),
             exons_included=config.get("features").get("exons", True),
@@ -384,11 +436,6 @@ else:
             makecB=config.get("final_output").get("cB", True),
             makecUP=config.get("final_output").get("cUP", False),
             MaxMem=config.get("max_merge_mem", "8G"),
-        log:
-            "logs/merge_features_and_muts/{sample}.log",
-        threads: 32
-        conda:
-            "../envs/merge.yaml"
         shell:
             """
             Rscript {params.rscript:q} \
@@ -412,15 +459,15 @@ rule makecU:
     output:
         mutpos="results/cB/mutpos.csv.gz",
         mutposfilter="results/cB/mutpos_filtered.csv.gz",
+    log:
+        "logs/makecU/makecU.log",
+    conda:
+        "../envs/full.yaml"
+    threads: MAKECB_THREADS
     params:
         shellscript=workflow.source_path("../scripts/bam2bakR/makecU.sh"),
         min_pos_coverage=config["min_pos_coverage"],
         max_pos_coverage=config["max_pos_coverage"],
-    log:
-        "logs/makecU/makecU.log",
-    threads: MAKECB_THREADS
-    conda:
-        "../envs/full.yaml"
     shell:
         """
         bash {params.shellscript:q} {threads} \
@@ -437,9 +484,9 @@ rule makecB:
         cB="results/cB/cB.csv.gz",
     log:
         "logs/makecB/makecB.log",
-    threads: 8
     conda:
         "../envs/full.yaml"
+    threads: 8
     shell:
         """
         {{ head -n 1 {input.cBins[0]:q}; tail -q -n +2 {input.cBins:q}; }} | pigz -p {threads} > {output.cB:q} 2> {log:q}
@@ -453,44 +500,84 @@ rule makecUP:
         cUP="results/cUP/cUP.csv.gz",
     log:
         "logs/makecUP/makecUP.log",
-    threads: 8
     conda:
         "../envs/full.yaml"
+    threads: 8
     shell:
         """
         {{ head -n 1 {input.cUPins[0]:q}; tail -q -n +2 {input.cUPins:q}; }} | pigz -p {threads} > {output.cUP:q} 2> {log:q}
         """
 
 
-# Make color-coded tracks
+# Make mutation-stratified browser tracks (.tdf and/or .bw)
 rule maketdf:
     input:
         counts="results/counts/{sample}_counts.csv.gz",
-        bam="results/coord_bam/{sample}.bam",
-        bai="results/coord_bam/{sample}.bam.bai",
+        bam="results/sf_reads/{sample}.s.bam",
         scale="results/normalization/scale",
     output:
         sentinel=temp("results/tracks/{sample}_success.txt"),
-        tdfs=expand(
-            "results/tracks/{{sample}}.{mut}.{id}.{strand}.tdf",
-            mut=Mutation_Types,
-            id=[0, 1, 2, 3, 4, 5],
-            strand=["pos", "min"],
-        ),
-    params:
-        shellscript=workflow.source_path("../scripts/bam2bakR/tracks.sh"),
-        pythonscript=workflow.source_path("../scripts/bam2bakR/count_to_tracks.py"),
-        mut_tracks=config["mut_tracks"],
-        genome=config["genome"],
-        WSL=config["WSL"],
-        normalize=config["normalize"],
-        strand=STRAND,
+        tracks=get_sample_track_outputs(),
     log:
         "logs/maketdf/{sample}.log",
-    threads: 10
     conda:
         "../envs/full.yaml"
+    threads: 8
+    params:
+        pythonscript=workflow.source_path(
+            "../scripts/bam2bakR/build_mutation_tracks.py"
+        ),
+        mut_tracks=config["mut_tracks"],
+        track_format=TRACK_FORMAT,
+        normalize=config["normalize"],
+        strand=STRAND,
     shell:
         """
-        bash {params.shellscript:q} {threads} {wildcards.sample:q} {input.counts:q} {input.bam:q} {input.scale:q} {params.mut_tracks:q} {params.genome:q} {params.WSL} {params.normalize} {params.pythonscript:q} {params.strand:q} {output.sentinel:q} 1> {log:q} 2>&1
+        python {params.pythonscript:q} \
+            --bam {input.bam:q} \
+            --counts {input.counts:q} \
+            --sample {wildcards.sample:q} \
+            --mut-types {params.mut_tracks:q} \
+            --strand {params.strand:q} \
+            --format {params.track_format:q} \
+            --out-dir results/tracks \
+            --scale {input.scale:q} \
+            --normalize {params.normalize} \
+            --threads {threads} \
+            --sentinel {output.sentinel:q} 1> {log:q} 2>&1
         """
+
+
+if TRACK_FORMAT in ("bigwig", "both"):
+
+    rule make_igv_session:
+        input:
+            bws=expand(
+                "results/tracks/{sample}.{mut}.{id}.{strand}.bw",
+                sample=SAMP_NAMES,
+                mut=Mutation_Types,
+                id=[0, 1, 2, 3, 4, 5],
+                strand=["pos", "min"],
+            ),
+        output:
+            xml="results/tracks/igv_session.xml",
+        log:
+            "logs/maketdf/igv_session.log",
+        conda:
+            "../envs/full.yaml"
+        threads: 1
+        params:
+            pythonscript=workflow.source_path(
+                "../scripts/bam2bakR/build_mutation_tracks.py"
+            ),
+            samples=SAMP_NAMES,
+            mut_tracks=config["mut_tracks"],
+            genome=str(config.get("genome", "")),
+        shell:
+            """
+            python {params.pythonscript:q} \
+                --write-igv-session {output.xml:q} \
+                --samples {params.samples:q} \
+                --mut-types {params.mut_tracks:q} \
+                --genome-id {params.genome:q} 1> {log:q} 2>&1
+            """
