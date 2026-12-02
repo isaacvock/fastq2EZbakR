@@ -91,6 +91,7 @@ for _mut_key, _mut_default in (
     ("min_end_distance", 0),
     ("mut_overlap_mode", "quality_first"),
     ("track_format", "tdf"),
+    ("igv_genome", ""),
 ):
     if _mut_key not in config:
         config[_mut_key] = _mut_default

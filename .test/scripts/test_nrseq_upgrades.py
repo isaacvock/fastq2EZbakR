@@ -239,6 +239,7 @@ def test_tracks_bigwig_igv_session_and_nrseq_qc():
             fh.write("S1 2.5\n")
 
         tracks_dir = os.path.join(tmp, "tracks")
+        bw_dir = os.path.join(tracks_dir, "bigwig")
         build_tracks.main(
             [
                 "--bam",
@@ -262,36 +263,75 @@ def test_tracks_bigwig_igv_session_and_nrseq_qc():
             ]
         )
 
+        # BigWigs must go into tracks/bigwig/ and never pollute top-level tracks/
+        assert not [
+            fn for fn in os.listdir(tracks_dir) if fn.endswith(".bw")
+        ] if os.path.isdir(tracks_dir) else True
+
         # Verify BigWig values at 10..20: ge0 has 2 reads * 2.5 = 5.0; ge2 has 1 read * 2.5 = 2.5; ge3 has 0
-        with pyBigWig.open(os.path.join(tracks_dir, "S1.TC.0.pos.bw")) as bw0:
+        with pyBigWig.open(os.path.join(bw_dir, "S1.TC.0.pos.bw")) as bw0:
             assert bw0.values("chr1", 10, 20) == [5.0] * 10
-        with pyBigWig.open(os.path.join(tracks_dir, "S1.TC.2.pos.bw")) as bw2:
+        with pyBigWig.open(os.path.join(bw_dir, "S1.TC.2.pos.bw")) as bw2:
             assert bw2.values("chr1", 10, 20) == [2.5] * 10
-        with pyBigWig.open(os.path.join(tracks_dir, "S1.TC.3.pos.bw")) as bw3:
+        with pyBigWig.open(os.path.join(bw_dir, "S1.TC.3.pos.bw")) as bw3:
             vals3 = bw3.values("chr1", 10, 20)
             assert all(v is None or v == 0.0 or v != v for v in vals3)
 
-        xml_path = os.path.join(tracks_dir, "igv_session.xml")
+        # Cluster FASTA path (/oak/.../hg38.fa) -> clean 'hg38', never raw path
+        xml_path = os.path.join(bw_dir, "igv_session.xml")
         build_tracks.main(
             [
                 "--write-igv-session",
                 xml_path,
                 "--samples",
                 "S1",
+                "S2",
                 "--mut-types",
                 "TC",
                 "--genome-id",
-                "hg38",
+                "/oak/stanford/refs/hg38/hg38.fa",
             ]
         )
         tree = ET.parse(xml_path)
         root = tree.getroot()
+        assert root.attrib.get("genome") == "hg38"
         merged_tracks = [
             el
-            for el in root.iter("Track")
-            if el.attrib.get("clazz") == "org.broad.igv.track.MergedTrack"
+            for el in root.find("Panel").findall("Track")
+            if el.attrib.get("clazz") == "org.broad.igv.track.MergedTracks"
         ]
-        assert len(merged_tracks) == 2  # pos and min
+        assert [el.attrib["name"] for el in merged_tracks] == [
+            "S1 TC (+)",
+            "S1 TC (-)",
+            "S2 TC (+)",
+            "S2 TC (-)",
+        ]
+        for mt_el in merged_tracks:
+            assert mt_el.attrib.get("alpha") == "1.0"
+            assert mt_el.attrib.get("autoScale") == "true"
+            sub_tracks = mt_el.findall("Track")
+            assert len(sub_tracks) == 6
+            assert [s.attrib["color"] for s in sub_tracks] == list(
+                build_tracks.TRACK_COLORS["DEFAULT"]
+            )
+            assert all(s.attrib.get("autoScale") == "true" for s in sub_tracks)
+            assert len(mt_el.findall("DataRange")) == 1
+
+        # Generic/custom FASTA path -> omits genome= attribute altogether
+        xml_custom = os.path.join(bw_dir, "igv_session_custom.xml")
+        build_tracks.main(
+            [
+                "--write-igv-session",
+                xml_custom,
+                "--samples",
+                "S1",
+                "--mut-types",
+                "TC",
+                "--genome-id",
+                "data/genome/genome.fasta",
+            ]
+        )
+        assert "genome" not in ET.parse(xml_custom).getroot().attrib
 
         # Verify NR-seq MultiQC custom content files
         snp_path = os.path.join(tmp, "snp.txt")

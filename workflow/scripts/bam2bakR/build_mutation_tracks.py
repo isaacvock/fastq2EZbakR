@@ -16,6 +16,7 @@ import csv
 import gzip
 import itertools
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,30 @@ from xml.sax.saxutils import escape as xml_escape
 
 import pyBigWig
 import pysam
+
+
+IGV_ASSEMBLY_ALIASES = {
+    "hg38": "hg38",
+    "grch38": "hg38",
+    "hg19": "hg19",
+    "grch37": "hg19",
+    "mm39": "mm39",
+    "grcm39": "mm39",
+    "mm10": "mm10",
+    "grcm38": "mm10",
+    "dm6": "dm6",
+    "bdgp6": "dm6",
+    "ce11": "ce11",
+    "wbcel235": "ce11",
+    "danrer11": "danRer11",
+    "grcz11": "danRer11",
+    "rn7": "rn7",
+    "mratbn7": "rn7",
+    "saccer3": "sacCer3",
+    "r64": "sacCer3",
+    "tair10": "tair10",
+}
+SPIKEIN_MARKERS = frozenset(("ercc", "spike", "spikein", "sirv", "sequin"))
 
 
 TRACK_COLORS = {
@@ -259,25 +284,81 @@ def write_bedgraph_and_tdf(
         )
 
 
-def write_igv_session_xml(out_xml_path, samples, mut_types, genome_id=""):
+def resolve_igv_genome_id(raw_genome="", explicit_igv_genome=""):
+    """
+    Resolve a portable IGV built-in genome assembly ID (e.g. 'hg38', 'mm39') without
+    ever emitting cluster/local filesystem FASTA paths into `igv_session.xml`.
+    Returns '' when unknown or hybrid/spike-in so `<Session>` omits `genome=` and
+    IGV Desktop keeps whichever genome the user already has active.
+    """
+    explicit = str(explicit_igv_genome or "").strip()
+    if explicit:
+        if explicit.lower() in ("none", "omit", "off", "false"):
+            return ""
+        return explicit
+
+    raw = str(raw_genome or "").strip()
+    if not raw:
+        return ""
+
+    # Strip common FASTA extensions from basename and tokenize basename + parent dir
+    normalized = raw.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
+    candidates = parts[-2:] if len(parts) >= 2 else parts[-1:]
+
+    matched_assemblies = set()
+    for part in candidates:
+        stem = re.sub(
+            r"\.(fa|fasta|fna|fas|genome)(\.gz|\.bgz)?$",
+            "",
+            part,
+            flags=re.IGNORECASE,
+        )
+        tokens = [t.lower() for t in re.split(r"[^A-Za-z0-9]+", stem) if t]
+        if any(tok in SPIKEIN_MARKERS for tok in tokens):
+            return ""
+        for tok in tokens:
+            if tok in IGV_ASSEMBLY_ALIASES:
+                matched_assemblies.add(IGV_ASSEMBLY_ALIASES[tok])
+            else:
+                for prefix, canonical in IGV_ASSEMBLY_ALIASES.items():
+                    if tok.startswith(prefix) and tok[len(prefix) :].isdigit():
+                        matched_assemblies.add(canonical)
+
+    if len(matched_assemblies) == 1:
+        return next(iter(matched_assemblies))
+    return ""
+
+
+def write_igv_session_xml(
+    out_xml_path, samples, mut_types, genome_id="", igv_genome=""
+):
     """
     Write a portable IGV v8 session XML grouping cumulative bins `0..5` per
-    `(sample, mut_type, strand)` into pre-overlaid, color-graded MergedTracks.
+    `(sample, mut_type, strand)` into pre-overlaid, solid-color `MergedTracks`.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_xml_path)), exist_ok=True)
-    genome_attr = xml_escape(genome_id) if genome_id else ""
+    resolved_genome = resolve_igv_genome_id(genome_id, igv_genome)
+    genome_clause = (
+        f'genome="{xml_escape(resolved_genome)}" ' if resolved_genome else ""
+    )
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8" standalone="no"?>',
-        f'<Session genome="{genome_attr}" hasGeneTrack="true" hasSequenceTrack="true" version="8">',
+        (
+            f"<Session {genome_clause}"
+            'hasGeneTrack="true" hasSequenceTrack="true" locus="All" version="8">'
+        ),
         "    <Resources>",
     ]
     for sample in samples:
         for mt in mut_types:
-            for k in range(6):
-                for strand_name in ("pos", "min"):
+            for strand_name in ("pos", "min"):
+                for k in range(6):
                     rel_bw = xml_escape(f"{sample}.{mt}.{k}.{strand_name}.bw")
-                    lines.append(f'        <Resource path="{rel_bw}" type="bw"/>')
+                    lines.append(
+                        f'        <Resource name="{rel_bw}" path="{rel_bw}" type="bw"/>'
+                    )
     lines.append("    </Resources>")
     lines.append('    <Panel name="DataPanel">')
 
@@ -287,33 +368,31 @@ def write_igv_session_xml(out_xml_path, samples, mut_types, genome_id=""):
             for strand_name, strand_symbol in (("pos", "+"), ("min", "-")):
                 merged_id = xml_escape(f"{sample}_{mt}_{strand_name}_merged")
                 merged_name = xml_escape(f"{sample} {mt} ({strand_symbol})")
-                min_y, max_y = ("0.0", "10.0") if strand_name == "pos" else ("-10.0", "0.0")
-                lines.append(
-                    f'        <Track altColor="200,200,200" autoScale="true" '
-                    f'clazz="org.broad.igv.track.MergedTrack" color="200,200,200" '
-                    f'displayMode="COLLAPSED" fontSize="10" id="{merged_id}" '
-                    f'name="{merged_name}" visible="true">'
+                min_y, max_y = (
+                    ("0.0", "10.0") if strand_name == "pos" else ("-10.0", "0.0")
                 )
                 lines.append(
-                    f'            <DataRange baseline="0.0" drawBaseline="true" '
-                    f'flipAxis="false" maximum="{max_y}" minimum="{min_y}" type="LINEAR"/>'
+                    f'        <Track alpha="1.0" altColor="200,200,200" '
+                    f'attributeKey="{merged_name}" autoScale="true" '
+                    f'clazz="org.broad.igv.track.MergedTracks" color="200,200,200" '
+                    f'displayMode="COLLAPSED" fontSize="10" id="{merged_id}" '
+                    f'name="{merged_name}" visible="true">'
                 )
                 for k in range(6):
                     col = colors[k]
                     rel_bw = xml_escape(f"{sample}.{mt}.{k}.{strand_name}.bw")
                     sub_name = xml_escape(f"{sample} {mt} >={k} ({strand_symbol})")
                     lines.append(
-                        f'            <Track altColor="{col}" autoScale="true" '
-                        f'clazz="org.broad.igv.track.DataSourceTrack" color="{col}" '
-                        f'displayMode="COLLAPSED" fontSize="10" id="{rel_bw}" '
-                        f'name="{sub_name}" renderer="BAR_CHART" visible="true" '
-                        f'windowFunction="mean">'
+                        f'            <Track altColor="{col}" attributeKey="{sub_name}" '
+                        f'autoScale="true" clazz="org.broad.igv.track.DataSourceTrack" '
+                        f'color="{col}" displayMode="COLLAPSED" fontSize="10" '
+                        f'id="{rel_bw}" name="{sub_name}" renderer="BAR_CHART" '
+                        f'visible="true" windowFunction="mean"/>'
                     )
-                    lines.append(
-                        f'                <DataRange baseline="0.0" drawBaseline="true" '
-                        f'flipAxis="false" maximum="{max_y}" minimum="{min_y}" type="LINEAR"/>'
-                    )
-                    lines.append("            </Track>")
+                lines.append(
+                    f'            <DataRange baseline="0.0" drawBaseline="true" '
+                    f'flipAxis="false" maximum="{max_y}" minimum="{min_y}" type="LINEAR"/>'
+                )
                 lines.append("        </Track>")
 
     lines.append("    </Panel>")
@@ -335,8 +414,16 @@ def run_sample_tracks(args):
         )
     want_bw = track_fmt in ("bigwig", "both")
     want_tdf = track_fmt in ("tdf", "both")
+    bw_out_dir = (
+        args.bw_out_dir.strip()
+        if getattr(args, "bw_out_dir", "").strip()
+        else os.path.join(args.out_dir, "bigwig")
+    )
 
-    os.makedirs(args.out_dir, exist_ok=True)
+    if want_tdf:
+        os.makedirs(args.out_dir, exist_ok=True)
+    if want_bw:
+        os.makedirs(bw_out_dir, exist_ok=True)
     norm_val = load_scale_factor(
         args.scale, args.sample, parse_bool(args.normalize)
     )
@@ -375,7 +462,7 @@ def run_sample_tracks(args):
             for s_idx, s_name in ((0, "pos"), (1, "min")):
                 for k in range(6):
                     bw_path = os.path.join(
-                        args.out_dir, f"{args.sample}.{mt}.{k}.{s_name}.bw"
+                        bw_out_dir, f"{args.sample}.{mt}.{k}.{s_name}.bw"
                     )
                     write_bigwig_track(
                         bw_path, chrom_header, all_intervals[(m_idx, s_idx, k)]
@@ -451,7 +538,12 @@ def parse_args(argv=None):
     parser.add_argument(
         "--genome-id",
         default="",
-        help="Optional genome identifier/path recorded in IGV session XML.",
+        help="Reference genome path or identifier used to infer built-in IGV assembly IDs.",
+    )
+    parser.add_argument(
+        "--igv-genome",
+        default="",
+        help="Explicit IGV genome ID override for --write-igv-session (or 'none' to omit).",
     )
     parser.add_argument("-b", "--bam", default="", help="Queryname-sorted sample BAM.")
     parser.add_argument(
@@ -477,7 +569,12 @@ def parse_args(argv=None):
         help="Track output format: tdf, bigwig, or both (default: tdf).",
     )
     parser.add_argument(
-        "-o", "--out-dir", default="results/tracks", help="Output tracks directory."
+        "-o", "--out-dir", default="results/tracks", help="Output directory for .tdf tracks."
+    )
+    parser.add_argument(
+        "--bw-out-dir",
+        default="",
+        help="Output directory for .bw tracks (defaults to <out-dir>/bigwig).",
     )
     parser.add_argument(
         "--scale", default="", help="Normalization scale file path."
@@ -505,6 +602,7 @@ def main(argv=None):
             args.samples,
             mut_types,
             genome_id=args.genome_id,
+            igv_genome=args.igv_genome,
         )
         return
     if not args.bam or not args.counts or not args.sample:

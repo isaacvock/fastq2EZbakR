@@ -232,6 +232,7 @@ def validate_workflow_outputs(config_path, workdir="."):
             )
 
     tracks_dir = _wpath("results", "tracks")
+    bw_tracks_dir = os.path.join(tracks_dir, "bigwig")
     track_format = str(cfg.get("track_format", "tdf")).strip().lower()
     if make_tracks:
         want_tdf = track_format in ("tdf", "both")
@@ -249,15 +250,18 @@ def validate_workflow_outputs(config_path, workdir="."):
                             )
                         if want_bw:
                             bw = os.path.join(
-                                tracks_dir, f"{s_name}.{mut}.{level}.{strand}.bw"
+                                bw_tracks_dir, f"{s_name}.{mut}.{level}.{strand}.bw"
                             )
                             assert os.path.isfile(bw) and os.path.getsize(bw) > 0, (
                                 f"Missing or empty BigWig track: {bw}"
                             )
         if want_bw:
-            session_xml = os.path.join(tracks_dir, "igv_session.xml")
+            session_xml = os.path.join(bw_tracks_dir, "igv_session.xml")
             assert os.path.isfile(session_xml) and os.path.getsize(session_xml) > 0, (
                 f"Missing IGV session XML: {session_xml}"
+            )
+            assert not glob.glob(os.path.join(tracks_dir, "*.bw")), (
+                f"BigWig files leaked into top-level {tracks_dir}"
             )
     else:
         assert not os.path.exists(tracks_dir), (

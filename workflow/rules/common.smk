@@ -848,7 +848,7 @@ def get_sample_track_outputs():
     if TRACK_FORMAT in ("bigwig", "both"):
         outputs.extend(
             expand(
-                "results/tracks/{{sample}}.{mut}.{id}.{strand}.bw",
+                "results/tracks/bigwig/{{sample}}.{mut}.{id}.{strand}.bw",
                 mut=Mutation_Types,
                 id=[0, 1, 2, 3, 4, 5],
                 strand=["pos", "min"],
@@ -888,14 +888,14 @@ def get_other_output():
         if TRACK_FORMAT in ("bigwig", "both"):
             target.append(
                 expand(
-                    "results/tracks/{sample}.{mut}.{id}.{strand}.bw",
+                    "results/tracks/bigwig/{sample}.{mut}.{id}.{strand}.bw",
                     sample=SAMP_NAMES,
                     mut=Mutation_Types,
                     id=[0, 1, 2, 3, 4, 5],
                     strand=["pos", "min"],
                 )
             )
-            target.append("results/tracks/igv_session.xml")
+            target.append("results/tracks/bigwig/igv_session.xml")
 
     if config.get("features").get("threeputr", False):
         target.append(THREEPUTR_ANNOTATION)

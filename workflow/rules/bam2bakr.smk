@@ -541,6 +541,7 @@ rule maketdf:
             --strand {params.strand:q} \
             --format {params.track_format:q} \
             --out-dir results/tracks \
+            --bw-out-dir results/tracks/bigwig \
             --scale {input.scale:q} \
             --normalize {params.normalize} \
             --threads {threads} \
@@ -553,14 +554,14 @@ if TRACK_FORMAT in ("bigwig", "both"):
     rule make_igv_session:
         input:
             bws=expand(
-                "results/tracks/{sample}.{mut}.{id}.{strand}.bw",
+                "results/tracks/bigwig/{sample}.{mut}.{id}.{strand}.bw",
                 sample=SAMP_NAMES,
                 mut=Mutation_Types,
                 id=[0, 1, 2, 3, 4, 5],
                 strand=["pos", "min"],
             ),
         output:
-            xml="results/tracks/igv_session.xml",
+            xml="results/tracks/bigwig/igv_session.xml",
         log:
             "logs/maketdf/igv_session.log",
         conda:
@@ -572,12 +573,14 @@ if TRACK_FORMAT in ("bigwig", "both"):
             ),
             samples=SAMP_NAMES,
             mut_tracks=config["mut_tracks"],
-            genome=str(config.get("genome", "")),
+            genome=str(config.get("genome", "") or ""),
+            igv_genome=str(config.get("igv_genome", "") or ""),
         shell:
             """
             python {params.pythonscript:q} \
                 --write-igv-session {output.xml:q} \
                 --samples {params.samples:q} \
                 --mut-types {params.mut_tracks:q} \
-                --genome-id {params.genome:q} 1> {log:q} 2>&1
+                --genome-id {params.genome:q} \
+                --igv-genome {params.igv_genome:q} 1> {log:q} 2>&1
             """

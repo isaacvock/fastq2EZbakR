@@ -213,10 +213,17 @@ make_tracks: True
 
 
 # Format for mutation-stratified sequencing tracks (only relevant if make_tracks == True)
-  # "tdf": IGV .tdf files with embedded color headers (default for backwards compatibility)
-  # "bigwig": stranded .bw files + pre-overlaid color-graded results/tracks/igv_session.xml
-  # "both": emit both .tdf and .bw (+ igv_session.xml)
+  # "tdf": IGV .tdf files in results/tracks/ with embedded color headers (default for backwards compatibility)
+  # "bigwig": stranded .bw files + pre-overlaid color-graded igv_session.xml in results/tracks/bigwig/
+  # "both": emit .tdf in results/tracks/ and .bw (+ igv_session.xml) in results/tracks/bigwig/
 track_format: "tdf"
+
+
+# Optional IGV genome identifier written to results/tracks/bigwig/igv_session.xml
+  # Leave empty ("") to infer standard IGV assembly IDs (e.g. hg38, mm39, dm6) from `genome`
+  # and omit the attribute when unknown (keeping whichever genome is currently active in IGV).
+  # Set to "none" to always omit the genome attribute, or e.g. "hg38" to specify explicitly.
+igv_genome: ""
 
 
 # Use RSEM to quantify transcript isoform abundances?
