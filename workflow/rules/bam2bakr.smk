@@ -573,14 +573,26 @@ if TRACK_FORMAT in ("bigwig", "both"):
             ),
             samples=SAMP_NAMES,
             mut_tracks=config["mut_tracks"],
-            genome=str(config.get("genome", "") or ""),
-            igv_genome=str(config.get("igv_genome", "") or ""),
+            genome_arg=(
+                "--genome-id {}".format(
+                    shlex.quote(str(config.get("genome", "")).strip())
+                )
+                if str(config.get("genome", "") or "").strip()
+                else ""
+            ),
+            igv_genome_arg=(
+                "--igv-genome {}".format(
+                    shlex.quote(str(config.get("igv_genome", "")).strip())
+                )
+                if str(config.get("igv_genome", "") or "").strip()
+                else ""
+            ),
         shell:
             """
             python {params.pythonscript:q} \
                 --write-igv-session {output.xml:q} \
                 --samples {params.samples:q} \
                 --mut-types {params.mut_tracks:q} \
-                --genome-id {params.genome:q} \
-                --igv-genome {params.igv_genome:q} 1> {log:q} 2>&1
+                {params.genome_arg} \
+                {params.igv_genome_arg} 1> {log:q} 2>&1
             """

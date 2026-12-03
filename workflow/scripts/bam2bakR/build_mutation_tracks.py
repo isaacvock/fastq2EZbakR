@@ -537,11 +537,15 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--genome-id",
+        nargs="?",
+        const="",
         default="",
         help="Reference genome path or identifier used to infer built-in IGV assembly IDs.",
     )
     parser.add_argument(
         "--igv-genome",
+        nargs="?",
+        const="",
         default="",
         help="Explicit IGV genome ID override for --write-igv-session (or 'none' to omit).",
     )

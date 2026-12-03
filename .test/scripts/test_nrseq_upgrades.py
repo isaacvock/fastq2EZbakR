@@ -317,7 +317,7 @@ def test_tracks_bigwig_igv_session_and_nrseq_qc():
             assert all(s.attrib.get("autoScale") == "true" for s in sub_tracks)
             assert len(mt_el.findall("DataRange")) == 1
 
-        # Generic/custom FASTA path -> omits genome= attribute altogether
+        # Generic/custom FASTA path + bare --igv-genome -> omits genome= attribute without CLI error
         xml_custom = os.path.join(bw_dir, "igv_session_custom.xml")
         build_tracks.main(
             [
@@ -329,6 +329,7 @@ def test_tracks_bigwig_igv_session_and_nrseq_qc():
                 "TC",
                 "--genome-id",
                 "data/genome/genome.fasta",
+                "--igv-genome",
             ]
         )
         assert "genome" not in ET.parse(xml_custom).getroot().attrib
