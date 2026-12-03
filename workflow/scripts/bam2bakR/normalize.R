@@ -31,7 +31,13 @@ args = commandArgs(trailingOnly = TRUE)
                      action = "store_false",
                      default = TRUE,
                      dest= "exon",
-                     help = 'If included, reads from exons and introns will be used for normalization'))
+                     help = 'If included, reads from exons and introns will be used for normalization'),
+        make_option(c("--inputs"), type="character",
+                     default = "",
+                     help = 'Optional comma-separated explicit featureCounts files'),
+        make_option(c("--samples"), type="character",
+                     default = "",
+                     help = 'Optional comma-separated sample names matching --inputs'))
 
     opt_parser <- OptionParser(option_list = option_list)
     opt <- parse_args(opt_parser) # Load options from command line.
@@ -60,31 +66,46 @@ master <- tibble()
 
 
 
-# Screw it, going to hardcode directory cause I can
-if(opt$exon){
-    dirs <- paste0(getwd(), "/results/featurecounts_exons/")
-}else{
-    dirs <- paste0(getwd(), "/results/featurecounts_genes/")
+if (!is.null(opt$inputs) && nzchar(opt$inputs)) {
+    samplenames <- trimws(strsplit(opt$inputs, ",")[[1]])
+    samplenames <- samplenames[nzchar(samplenames)]
+    if (!is.null(opt$samples) && nzchar(opt$samples)) {
+        snames <- trimws(strsplit(opt$samples, ",")[[1]])
+        snames <- snames[nzchar(snames)]
+        if (length(snames) != length(samplenames)) {
+            stop("Length of --samples must match --inputs.")
+        }
+    } else {
+        snames <- sub("\\.featureCounts$", "", basename(samplenames))
+    }
+    dir.create(dirname(opt$output), recursive = TRUE, showWarnings = FALSE)
+} else {
+    # Screw it, going to hardcode directory cause I can
+    if(opt$exon){
+        dirs <- paste0(getwd(), "/results/featurecounts_exons/")
+    }else{
+        dirs <- paste0(getwd(), "/results/featurecounts_genes/")
+    }
+
+    # Currently will not work alone due to fact that CORE files also have .featureCounts
+    samplefiles <- list.files(path = dirs,
+                              pattern = "\\.featureCounts$",
+                              recursive = FALSE)
+
+    print(dirs)
+    print(samplefiles)
+
+    # Remove the CORE files
+    samplefiles <- samplefiles[!grepl("\\.bam\\.featureCounts$", samplefiles)]
+
+    print(samplefiles)
+
+    # Create full directory path
+    samplenames <- paste0(dirs, samplefiles)
+
+    # Actual sample name wildcards
+    snames <- gsub(".featureCounts", "", samplefiles)
 }
-
-# Currently will not work alone due to fact that CORE files also have .featureCounts
-samplefiles <- list.files(path = dirs,
-                          pattern = "\\.featureCounts$",
-                          recursive = FALSE)
-
-print(dirs)
-print(samplefiles)
-
-# Remove the CORE files
-samplefiles <- samplefiles[!grepl("\\.bam\\.featureCounts$", samplefiles)]
-
-print(samplefiles)
-
-# Create full directory path
-samplenames <- paste0(dirs, samplefiles)
-
-# Actual sample name wildcards
-snames <- gsub(".featureCounts", "", samplefiles)
 
 
 # Loop through the samples to load them:
@@ -120,22 +141,27 @@ if (opt$spikename != "") {
 
 # Turn into a count matrix accceptable for edgeR
 rnames <- m[,1]
-m <- as.matrix(m[,-1])
+m <- as.matrix(m[,-1, drop = FALSE])
 storage.mode(m) <- "numeric"
 rownames(m) <- unlist(rnames)
 
 
 ### Normalize by edgeR:
 
-# Add dummy IDs (don't need them yet)
-ers <- rep("X", time = dim(m)[2])
-ers <- factor(ers)
-
 # Filter to only data-containing genes:
 keep <- rowSums(m > 0) > 1
-erde <- DGEList(m[keep,], group = ers)
-erde <- calcNormFactors(erde, method = "upperquartile")
-scale <- erde$samples$norm.factors*erde$samples$lib.size
+
+if (ncol(m) <= 1L) {
+  scale <- rep(1, times = ncol(m))
+} else if (sum(keep) == 0L) {
+  scale <- rep(NA_real_, times = ncol(m))
+} else {
+  # Add dummy IDs (don't need them yet)
+  ers <- factor(rep("X", times = ncol(m)))
+  erde <- DGEList(m[keep, , drop = FALSE], group = ers)
+  erde <- calcNormFactors(erde, method = "upperquartile")
+  scale <- erde$samples$norm.factors*erde$samples$lib.size
+}
 
 if (sum(is.finite(scale)) == length(scale)){
 

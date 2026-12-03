@@ -1,6 +1,5 @@
 from snakemake.utils import min_version
 
-
 ##### set minimum snakemake version #####
 
 min_version("6.4.1")
@@ -30,6 +29,9 @@ if config.get("lowRAM", False):
         "config['lowRAM'] is deprecated and ignored; merge_features_and_muts now streams via DuckDB."
     )
 
+if config.get("quantify_premRNA", False):
+    logger.warning("config['quantify_premRNA'] has been retired and is ignored.")
+
 if "run_rsem" not in config:
     config["run_rsem"] = True
 
@@ -42,7 +44,10 @@ if "download_fastqs" not in config:
 if "sra_accessions" not in config:
     config["sra_accessions"] = []
 
-if "strategies" in config:
+if "features" not in config or config["features"] is None:
+    config["features"] = {}
+
+if "strategies" in config and isinstance(config["strategies"], dict):
     if config["strategies"].get("RSEMp", False):
         logger.warning(
             "config['strategies']['RSEMp'] (RSEM_plus) has been retired; use features.tec + EZbakR isoform deconvolution instead."
@@ -50,11 +55,19 @@ if "strategies" in config:
     if "Transcripts" in config["strategies"]:
         config["features"]["tec"] = config["strategies"]["Transcripts"]
 
-if "tec" not in config["features"]:
-    config["features"]["tec"] = False
-
-if "transcripts" not in config["features"]:
-    config["features"]["transcripts"] = False
+for _feat_key, _feat_default in (
+    ("genes", True),
+    ("exons", True),
+    ("tec", False),
+    ("transcripts", False),
+    ("exonic_bins", False),
+    ("junctions", False),
+    ("threeputr", False),
+    ("eej", False),
+    ("eij", False),
+):
+    if _feat_key not in config["features"]:
+        config["features"][_feat_key] = _feat_default
 
 if "tec_mode" not in config:
     config["tec_mode"] = "auto"
@@ -73,6 +86,32 @@ if config.get("bcftools_mpileup_params", "") or config.get("bcftools_call_params
         "bcftools_mpileup_params and bcftools_call_params are deprecated; "
         "call_snps now uses samtools mpileup + call_snps.py (configure snp_mpileup_params and snp_* cutoffs)."
     )
+
+for _mut_key, _mut_default in (
+    ("min_end_distance", 0),
+    ("mut_overlap_mode", "quality_first"),
+    ("track_format", "tdf"),
+    ("igv_genome", ""),
+):
+    if _mut_key not in config:
+        config[_mut_key] = _mut_default
+
+for _umi_key, _umi_default in (
+    ("umi_enabled", False),
+    ("umi_extract", True),
+    ("umi_extract_method", "string"),
+    ("umi_pattern", ""),
+    ("umi_pattern2", ""),
+    ("umi_3prime", False),
+    ("umi_extract_extra", ""),
+    ("umi_qname_regex", "_(?P<umi>[ACGTN]+)$"),
+    ("umi_dedup_method", "directional"),
+    ("umi_edit_distance", 1),
+    ("umi_spliced_is_unique", True),
+    ("umi_dedup_extra", ""),
+):
+    if _umi_key not in config:
+        config[_umi_key] = _umi_default
 
 for _snp_key, _snp_default in (
     ("call_snps_without_ctl", False),
@@ -104,6 +143,40 @@ for _h3n_key, _h3n_default in (
     if _h3n_key not in config:
         config[_h3n_key] = _h3n_default
 
+for _opt_key, _opt_default in (
+    ("control_samples", []),
+    ("make_tracks", True),
+    ("mutpos", False),
+    ("normalize", True),
+    ("spikename", '""'),
+    ("use_exons_only", True),
+    ("max_merge_mem", "8G"),
+    ("flat_annotation", "data/annotation/flat.gtf"),
+    ("fc_genes_extra", "--nonOverlap 0"),
+    ("fc_exons_extra", "--nonOverlap 0"),
+    ("fc_exonbins_extra", "-M"),
+    ("fc_eej_extra", "-M"),
+    ("fc_eij_extra", "-M"),
+    ("fastp_adapters", ""),
+    ("fastp_parameters", ""),
+    ("fastqc_params", ""),
+    ("star_index_params", ""),
+    ("star_sam_tags", ["NH", "HI", "AS", "NM", "MD", "nM"]),
+    ("star_align_params", ""),
+    ("hisat2_index_params", ""),
+    ("hisat2_align_params", "--no-softclip"),
+    ("hisat2_index_base", ""),
+    ("rsem_index_params", ""),
+    ("rsem_quant_params", ""),
+    ("fasterq_dump_extras", "--skip-technical"),
+    ("min_pos_coverage", 1),
+    ("max_pos_coverage", 10000000),
+    ("junction_annotation_params", ""),
+    ("multiqc_extra", ""),
+):
+    if _opt_key not in config:
+        config[_opt_key] = _opt_default
+
 
 ##### setup report #####
 
@@ -117,6 +190,7 @@ report: "report/workflow.rst"
 include: "rules/common.smk"
 include: "rules/bam2bakr.smk"
 include: "rules/features.smk"
+include: "rules/multiQC.smk"
 
 
 if config["download_fastqs"]:
@@ -132,7 +206,6 @@ if not config["bam2bakr"]:
     if config["aligner"] == "star":
 
         include: "rules/rsem.smk"
-    include: "rules/multiQC.smk"
 
 
 if config.get("features").get("threeputr", False):

@@ -434,6 +434,21 @@ def _verify_sra_fastq_helpers(common_smk_path):
     assert ns["get_fastqc_read"](wc1) == expected_se[0]
     assert ns["get_hisat2_reads"](wc1, READS=[1]) == expected_se
 
+    # UMI extraction path resolution (PE & SE) and raw_only bypass
+    cfg["umi_enabled"] = True
+    cfg["umi_extract"] = True
+    assert ns["get_input_fastqs"](wc1) == [
+        "results/umi_extracted/SRR24069126.1.fastq.gz"
+    ]
+    assert ns["get_input_fastqs"](wc1, raw_only=True) == expected_se
+
+    cfg["PE"] = True
+    assert ns["get_input_fastqs"](wc1) == [
+        "results/umi_extracted/SRR24069126.1.fastq.gz",
+        "results/umi_extracted/SRR24069126.2.fastq.gz",
+    ]
+    assert ns["get_input_fastqs"](wc1, raw_only=True) == expected_pe
+
 
 def main():
     if len(sys.argv) != 5:

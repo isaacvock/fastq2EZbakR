@@ -1,8 +1,8 @@
 import glob
 import os
 import random
+import re
 import shlex
-
 
 ### Figure out if bam files or fastq files are provided
 if config.get("download_fastqs", False):
@@ -12,11 +12,6 @@ else:
     config["bam2bakr"] = bool(_sample_vals) and all(
         str(value).endswith(".bam") for value in _sample_vals
     )
-
-
-### If assigning reads to junctions, need to keep jI and jM tags
-if config["features"].get("junctions", False):
-    config["remove_tags"] = False
 
 
 ### GENERAL HELPER FUNCTIONS/VARIABLES USED IN ALL CASES
@@ -50,6 +45,100 @@ else:
 VALID_FASTQ_EXTS = (".fastq", ".fq", ".fastq.gz", ".fq.gz")
 
 
+### UMI EXTRACTION & DEDUPLICATION HELPERS
+
+UMI_ENABLED = bool(config.get("umi_enabled", False))
+UMI_EXTRACT_ACTIVE = (
+    UMI_ENABLED and bool(config.get("umi_extract", True)) and not config["bam2bakr"]
+)
+
+UMI_QNAME_REGEX = str(config.get("umi_qname_regex", "_(?P<umi>[ACGTN]+)$")).strip()
+if UMI_ENABLED:
+    try:
+        _umi_compiled = re.compile(UMI_QNAME_REGEX)
+    except re.error as exc:
+        raise ValueError(
+            "Invalid umi_qname_regex '{}': {}".format(UMI_QNAME_REGEX, exc)
+        ) from exc
+    if "umi" not in _umi_compiled.groupindex:
+        raise ValueError(
+            "umi_qname_regex '{}' must define a named '(?P<umi>...)' group.".format(
+                UMI_QNAME_REGEX
+            )
+        )
+
+UMI_EXTRACT_METHOD = str(config.get("umi_extract_method", "string")).strip().lower()
+if UMI_EXTRACT_ACTIVE:
+    if UMI_EXTRACT_METHOD not in ("string", "regex"):
+        raise ValueError(
+            "Unsupported umi_extract_method '{}'. Expected 'string' or 'regex'.".format(
+                config.get("umi_extract_method")
+            )
+        )
+    _umi_p1 = str(config.get("umi_pattern", "") or "").strip()
+    _umi_p2 = str(config.get("umi_pattern2", "") or "").strip()
+    if not _umi_p1 and not _umi_p2:
+        raise ValueError(
+            "umi_extract=True requires umi_pattern and/or umi_pattern2 to be set."
+        )
+    if _umi_p2 and not config["PE"]:
+        raise ValueError("umi_pattern2 cannot be used with single-end data (PE=False).")
+    _umi_ext_parts = ["--extract-method", shlex.quote(UMI_EXTRACT_METHOD)]
+    if _umi_p1:
+        _umi_ext_parts.extend(["--bc-pattern", shlex.quote(_umi_p1)])
+    if _umi_p2:
+        _umi_ext_parts.extend(["--bc-pattern2", shlex.quote(_umi_p2)])
+    if UMI_EXTRACT_METHOD == "string" and bool(config.get("umi_3prime", False)):
+        _umi_ext_parts.append("--3prime")
+    _umi_ext_extra = str(config.get("umi_extract_extra", "") or "").strip()
+    if _umi_ext_extra:
+        _umi_ext_parts.append(_umi_ext_extra)
+    UMI_EXTRACT_ARGS = " ".join(_umi_ext_parts)
+else:
+    UMI_EXTRACT_ARGS = ""
+
+UMI_DEDUP_METHOD = str(config.get("umi_dedup_method", "directional")).strip().lower()
+if UMI_ENABLED:
+    if UMI_DEDUP_METHOD not in (
+        "unique",
+        "percentile",
+        "cluster",
+        "adjacency",
+        "directional",
+    ):
+        raise ValueError(
+            "Unsupported umi_dedup_method '{}'. Expected unique, percentile, "
+            "cluster, adjacency, or directional.".format(config.get("umi_dedup_method"))
+        )
+    _umi_dedup_parts = [
+        "--extract-umi-method=tag",
+        "--umi-tag=RX",
+        "--method={}".format(shlex.quote(UMI_DEDUP_METHOD)),
+    ]
+    if UMI_DEDUP_METHOD != "unique":
+        _umi_dedup_parts.append(
+            "--edit-distance-threshold={}".format(
+                int(config.get("umi_edit_distance", 1))
+            )
+        )
+    if bool(config.get("umi_spliced_is_unique", True)):
+        _umi_dedup_parts.append("--spliced-is-unique")
+    if config["PE"]:
+        _umi_dedup_parts.append("--paired")
+    _umi_dedup_extra = str(config.get("umi_dedup_extra", "") or "").strip()
+    if _umi_dedup_extra:
+        _umi_dedup_parts.append(_umi_dedup_extra)
+    UMI_DEDUP_ARGS = " ".join(_umi_dedup_parts)
+else:
+    UMI_DEDUP_ARGS = ""
+
+TX_BAM_PATTERN = (
+    "results/umi_dedup/{sample}-Aligned.toTranscriptome.out.bam"
+    if (UMI_ENABLED and not config["bam2bakr"] and config["aligner"] == "star")
+    else "results/align/{sample}-Aligned.toTranscriptome.out.bam"
+)
+
+
 # Avoid f-strings in .smk files: Python 3.12 (PEP 701) + Snakemake <8.x
 # injects whitespace around f-string token boundaries during .smk parsing.
 def _list_sample_fastqs(fastq_path):
@@ -71,7 +160,20 @@ def _list_sample_fastqs(fastq_path):
 
 # Define the function to get input FASTQ files
 # Suggested in issue #23: https://github.com/isaacvock/fastq2EZbakR/issues/23
-def get_input_fastqs(wildcards):
+def get_input_fastqs(wildcards, raw_only=False):
+    umi_extract_active = (
+        not raw_only
+        and bool(config.get("umi_enabled", False))
+        and bool(config.get("umi_extract", True))
+        and not bool(config.get("bam2bakr", False))
+    )
+    if umi_extract_active:
+        reads = [1, 2] if config.get("PE", False) else [1]
+        return [
+            "results/umi_extracted/{}.{}.fastq.gz".format(wildcards.sample, read)
+            for read in reads
+        ]
+
     logger.debug("Resolving input for sample: {}".format(wildcards.sample))
 
     if config.get("download_fastqs", False):
@@ -92,11 +194,15 @@ def get_input_fastqs(wildcards):
     return fastq_files
 
 
+def get_raw_input_fastqs(wildcards):
+    return get_input_fastqs(wildcards, raw_only=True)
+
+
 # Check if fastq files are gzipped
 fastq_paths = config.get("samples", {})
-is_gz = False
+is_gz = UMI_EXTRACT_ACTIVE
 
-if not config["download_fastqs"] and not config["bam2bakr"]:
+if not config["download_fastqs"] and not config["bam2bakr"] and not is_gz:
     for p in fastq_paths.values():
         fastqs = [
             path
@@ -109,10 +215,34 @@ if not config["download_fastqs"] and not config["bam2bakr"]:
             is_gz = True
 
 
-# Get mutation types to track
+# Get mutation types andcalling/track parameters
 MutTypes = config["mut_tracks"]
 Mutation_Types = [m.strip() for m in MutTypes.split(",") if m.strip()]
 Nucleotide_Types = ["n{}".format(muttype[0]) for muttype in Mutation_Types]
+
+MIN_END_DISTANCE = int(config.get("min_end_distance", 0))
+if isinstance(config.get("min_end_distance", 0), bool) or MIN_END_DISTANCE < 0:
+    raise ValueError(
+        "Invalid min_end_distance '{}'. Expected an integer >= 0.".format(
+            config.get("min_end_distance")
+        )
+    )
+
+MUT_OVERLAP_MODE = str(config.get("mut_overlap_mode", "quality_first")).strip().lower()
+if MUT_OVERLAP_MODE not in ("quality_first", "prefer_mutant"):
+    raise ValueError(
+        "Unsupported mut_overlap_mode '{}'. Expected 'quality_first' or 'prefer_mutant'.".format(
+            config.get("mut_overlap_mode")
+        )
+    )
+
+TRACK_FORMAT = str(config.get("track_format", "tdf")).strip().lower()
+if TRACK_FORMAT not in ("tdf", "bigwig", "both"):
+    raise ValueError(
+        "Unsupported track_format '{}'. Expected 'tdf', 'bigwig', or 'both'.".format(
+            config.get("track_format")
+        )
+    )
 
 
 ### FASTQC HELPERS
@@ -257,11 +387,6 @@ HISAT3N_ALIGN_EXTRA = " ".join(
 
 ### Extra parameters passed to STAR alignment
 
-if config.get("quantify_premRNA", False):
-    AandQ_ANNOTATION = "results/modify_annotation/modified_annotation.gtf"
-else:
-    AandQ_ANNOTATION = config["annotation"]
-
 STAR_PARAMS = str(config.get("star_align_params", ""))
 args = STAR_PARAMS.split()
 
@@ -310,12 +435,12 @@ if "--outSAMtype" in args:
 else:
     args.extend(["--outSAMtype", "BAM", "Unsorted"])
 
-# Force --sjdbGTFfile to AandQ_ANNOTATION without clobbering adjacent flags
+# Force --sjdbGTFfile to annotation without clobbering adjacent flags
 if "--sjdbGTFfile" in args:
     idx, next_flag_idx = _find_flag_span(args, "--sjdbGTFfile")
-    args[idx + 1 : next_flag_idx] = [str(AandQ_ANNOTATION)]
+    args[idx + 1 : next_flag_idx] = [str(config["annotation"])]
 else:
-    args.extend(["--sjdbGTFfile", str(AandQ_ANNOTATION)])
+    args.extend(["--sjdbGTFfile", str(config["annotation"])])
 
 STAR_EXTRA = " ".join(args)
 
@@ -709,6 +834,29 @@ if not (any(config["final_output"].values()) or config.get("mutpos", False)):
     raise ValueError("One of final_output values must be True!")
 
 
+def get_sample_track_outputs():
+    outputs = []
+    if TRACK_FORMAT in ("tdf", "both"):
+        outputs.extend(
+            expand(
+                "results/tracks/{{sample}}.{mut}.{id}.{strand}.tdf",
+                mut=Mutation_Types,
+                id=[0, 1, 2, 3, 4, 5],
+                strand=["pos", "min"],
+            )
+        )
+    if TRACK_FORMAT in ("bigwig", "both"):
+        outputs.extend(
+            expand(
+                "results/tracks/bigwig/{{sample}}.{mut}.{id}.{strand}.bw",
+                mut=Mutation_Types,
+                id=[0, 1, 2, 3, 4, 5],
+                strand=["pos", "min"],
+            )
+        )
+    return outputs
+
+
 def get_other_output():
     target = []
 
@@ -727,21 +875,32 @@ def get_other_output():
         )
 
     if config.get("make_tracks", True):
-        target.append(
-            expand(
-                "results/tracks/{sample}.{mut}.{id}.{strand}.tdf",
-                sample=SAMP_NAMES,
-                mut=Mutation_Types,
-                id=[0, 1, 2, 3, 4, 5],
-                strand=["pos", "min"],
+        if TRACK_FORMAT in ("tdf", "both"):
+            target.append(
+                expand(
+                    "results/tracks/{sample}.{mut}.{id}.{strand}.tdf",
+                    sample=SAMP_NAMES,
+                    mut=Mutation_Types,
+                    id=[0, 1, 2, 3, 4, 5],
+                    strand=["pos", "min"],
+                )
             )
-        )
+        if TRACK_FORMAT in ("bigwig", "both"):
+            target.append(
+                expand(
+                    "results/tracks/bigwig/{sample}.{mut}.{id}.{strand}.bw",
+                    sample=SAMP_NAMES,
+                    mut=Mutation_Types,
+                    id=[0, 1, 2, 3, 4, 5],
+                    strand=["pos", "min"],
+                )
+            )
+            target.append("results/tracks/bigwig/igv_session.xml")
 
     if config.get("features").get("threeputr", False):
         target.append(THREEPUTR_ANNOTATION)
 
-    if not config["bam2bakr"]:
-        target.append("results/multiqc/multiqc_report.html")
+    target.append("results/multiqc/multiqc_report.html")
 
     if config["aligner"] == "star" and not config["bam2bakr"] and config["run_rsem"]:
         target.append(expand("results/rsem/{SID}.isoforms.results", SID=SAMP_NAMES))
@@ -768,20 +927,103 @@ CUPINPUT = expand(
 )
 
 
-##### MULTIQC INPUT ######
+##### FEATURE SUMMARY & MULTIQC INPUTS #####
 
-MULTIQC_INPUT = expand(
-    "results/fastqc/{sample}_r{read}_fastqc.{ext}",
-    sample=SAMP_NAMES,
-    read=READS,
-    ext=["html", "zip"],
-)
 
-if config.get("aligner") == "star":
-    MULTIQC_INPUT.append(
-        expand("results/align/{sample}-Log.final.out", sample=SAMP_NAMES)
+def get_feature_summary_inputs():
+    summaries = []
+    feats = config.get("features", {})
+    if feats.get("genes", True):
+        summaries.extend(
+            expand(
+                "results/featurecounts_genes/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    if feats.get("exons", True):
+        summaries.extend(
+            expand(
+                "results/featurecounts_exons/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    if feats.get("transcripts", False):
+        summaries.extend(
+            expand(
+                "results/featurecounts_transcripts/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    if feats.get("exonic_bins", False):
+        summaries.extend(
+            expand(
+                "results/featurecounts_exonbins/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    if feats.get("threeputr", False):
+        summaries.extend(
+            expand(
+                "results/featurecounts_3utr/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    if feats.get("eej", False):
+        summaries.extend(
+            expand(
+                "results/featurecounts_eej/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    if feats.get("eij", False):
+        summaries.extend(
+            expand(
+                "results/featurecounts_eij/{sample}.featureCounts.summary",
+                sample=SAMP_NAMES,
+            )
+        )
+    return summaries
+
+
+MULTIQC_INPUT = [
+    "results/nrseq_qc/nrseq_general_stats_mqc.yaml",
+    "results/nrseq_qc/nrseq_mut_spectrum_mqc.yaml",
+    "results/nrseq_qc/nrseq_read_muts_mqc.yaml",
+]
+MULTIQC_INPUT.extend(get_feature_summary_inputs())
+
+if UMI_ENABLED:
+    MULTIQC_INPUT.extend(
+        expand("results/umi_dedup/{sample}_edit_distance.tsv", sample=SAMP_NAMES)
     )
-elif config.get("aligner") == "hisat3n":
-    MULTIQC_INPUT.append(
-        expand("results/align/{sample}_summary.txt", sample=SAMP_NAMES)
+    if UMI_EXTRACT_ACTIVE:
+        MULTIQC_INPUT.extend(
+            expand("results/umi_extract/{sample}.log", sample=SAMP_NAMES)
+        )
+
+if not config["bam2bakr"]:
+    MULTIQC_INPUT.extend(
+        expand(
+            "results/fastqc/{sample}_r{read}_fastqc.{ext}",
+            sample=SAMP_NAMES,
+            read=READS,
+            ext=["html", "zip"],
+        )
     )
+    if not config["skip_trimming"]:
+        if config["PE"]:
+            MULTIQC_INPUT.extend(
+                expand("results/reports/{sample}.json", sample=SAMP_NAMES)
+            )
+        else:
+            MULTIQC_INPUT.extend(
+                expand("results/reports/{sample}.1.json", sample=SAMP_NAMES)
+            )
+    if config.get("aligner") == "star":
+        MULTIQC_INPUT.extend(
+            expand("results/align/{sample}-Log.final.out", sample=SAMP_NAMES)
+        )
+    elif config.get("aligner") == "hisat3n":
+        MULTIQC_INPUT.extend(
+            expand("results/align/{sample}_summary.txt", sample=SAMP_NAMES)
+        )
