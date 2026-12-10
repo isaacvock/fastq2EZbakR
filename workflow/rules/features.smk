@@ -13,12 +13,12 @@ rule featurecounts_genes:
             ".featureCounts.summary",
         ),
         temp("results/featurecounts_genes/{sample}.s.bam.featureCounts"),
+    log:
+        "logs/featurecounts_genes/{sample}.log",
     threads: 20
     params:
         strand=FC_STRAND,
         extra=config["fc_genes_extra"] + FC_GENES_PARAMS,
-    log:
-        "logs/featurecounts_genes/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"
 
@@ -36,12 +36,12 @@ rule featurecounts_exons:
             ".featureCounts.jcounts",
         ),
         temp("results/featurecounts_exons/{sample}.s.bam.featureCounts"),
+    log:
+        "logs/featurecounts_exons/{sample}.log",
     threads: 20
     params:
         strand=FC_STRAND,
         extra=config["fc_exons_extra"] + FC_EXONS_PARAMS,
-    log:
-        "logs/featurecounts_exons/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"
 
@@ -58,12 +58,12 @@ rule featurecounts_transcripts:
             ".featureCounts.summary",
         ),
         temp("results/featurecounts_transcripts/{sample}.s.bam.featureCounts"),
+    log:
+        "logs/featurecounts_transcripts/{sample}.log",
     threads: 20
     params:
         strand=FC_STRAND,
         extra=config["fc_transcripts_extra"] + FC_TRANSCRIPTS_PARAMS,
-    log:
-        "logs/featurecounts_transcripts/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"
 
@@ -80,12 +80,12 @@ rule featurecounts_exonbins:
             ".featureCounts.summary",
         ),
         temp("results/featurecounts_exonbins/{sample}.s.bam.featureCounts"),
+    log:
+        "logs/featurecounts_exonbins/{sample}.log",
     threads: 20
     params:
         strand=FC_STRAND,
         extra=config["fc_exonbins_extra"] + FC_EXONBINS_PARAMS,
-    log:
-        "logs/featurecounts_exonbins/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"
 
@@ -99,13 +99,13 @@ if TEC_MODE == "transcriptome":
                 bam="results/rsem/{sample}.transcript.bam",
             output:
                 table=temp("results/read_to_transcripts/{sample}.csv"),
-            params:
-                strandedness=config["strandedness"],
             log:
                 "logs/read_to_transcripts/{sample}.log",
             conda:
                 "../envs/full.yaml"
             threads: 4
+            params:
+                strandedness=config["strandedness"],
             script:
                 "../scripts/features/transcript_assignment.py"
 
@@ -114,16 +114,16 @@ if TEC_MODE == "transcriptome":
         # Get strand-compatible isoforms a read maps to from the STAR transcriptome BAM
         rule read_to_transcripts:
             input:
-                bam="results/align/{sample}-Aligned.toTranscriptome.out.bam",
+                bam=TX_BAM_PATTERN,
             output:
                 table=temp("results/read_to_transcripts/{sample}.csv"),
-            params:
-                strandedness=config["strandedness"],
             log:
                 "logs/read_to_transcripts/{sample}.log",
             conda:
                 "../envs/full.yaml"
             threads: 4
+            params:
+                strandedness=config["strandedness"],
             script:
                 "../scripts/features/transcript_assignment.py"
 
@@ -136,17 +136,17 @@ else:
             gtf=config["annotation"],
         output:
             table=temp("results/read_to_transcripts/{sample}.csv"),
+        log:
+            "logs/read_to_transcripts/{sample}.log",
+        conda:
+            "../envs/full.yaml"
+        threads: 8
         params:
             pythonscript=workflow.source_path(
                 "../scripts/features/genome_tec_assignment.py"
             ),
             strandedness=config["strandedness"],
             end_overhang=config.get("tec_end_overhang", 2),
-        log:
-            "logs/read_to_transcripts/{sample}.log",
-        conda:
-            "../envs/full.yaml"
-        threads: 8
         shell:
             """
             python {params.pythonscript:q} \
@@ -165,13 +165,13 @@ rule read_to_junctions:
         bam="results/sf_reads/{sample}.s.bam",
     output:
         table=temp("results/read_to_junctions/{sample}.csv.gz"),
-    params:
-        pythonscript=workflow.source_path("../scripts/features/junction_assignment.py"),
     log:
         "logs/read_to_junctions/{sample}.log",
-    threads: 8
     conda:
         "../envs/full.yaml"
+    threads: 8
+    params:
+        pythonscript=workflow.source_path("../scripts/features/junction_assignment.py"),
     shell:
         """
         python {params.pythonscript:q} -b {input.bam:q} -o {output.table:q} -t {threads} 1> {log:q} 2>&1
@@ -184,14 +184,14 @@ rule junction_annotation:
         config["annotation"],
     output:
         "junction_annotation/junctions.gtf",
+    log:
+        "logs/junction_annotation/junctions.log",
+    conda:
+        "../envs/junctions.yaml"
+    threads: 1
     params:
         rscript=workflow.source_path("../scripts/features/junction_annotation.R"),
         extra=config["junction_annotation_params"],
-    log:
-        "logs/junction_annotation/junctions.log",
-    threads: 1
-    conda:
-        "../envs/junctions.yaml"
     shell:
         r"""
         Rscript {params.rscript:q} -r {input:q} -o {output:q} {params.extra} 1> {log:q} 2>&1
@@ -210,12 +210,12 @@ rule featurecounts_eej:
             ".featureCounts.summary",
         ),
         temp("results/featurecounts_eej/{sample}.s.bam.featureCounts"),
+    log:
+        "logs/featurecounts_eej/{sample}.log",
     threads: 20
     params:
         strand=FC_STRAND,
         extra=config["fc_eej_extra"] + FC_EEJ_PARAMS,
-    log:
-        "logs/featurecounts_eej/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"
 
@@ -232,12 +232,12 @@ rule featurecounts_eij:
             ".featureCounts.summary",
         ),
         temp("results/featurecounts_eij/{sample}.s.bam.featureCounts"),
+    log:
+        "logs/featurecounts_eij/{sample}.log",
     threads: 20
     params:
         strand=FC_STRAND,
         extra=config["fc_eij_extra"] + FC_EIJ_PARAMS,
-    log:
-        "logs/featurecounts_eij/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"
 
@@ -254,13 +254,13 @@ rule featurecounts_3utr:
             ".featureCounts.summary",
         ),
         temp(FC_3UTR_CORE_OUT),
+    log:
+        "logs/featurecounts_3utr/{sample}.log",
     conda:
         "../envs/genomictools.yaml"
+    threads: 20
     params:
         strand=FC_STRAND,
         extra=FC_3UTR_PARAMS,
-    threads: 20
-    log:
-        "logs/featurecounts_3utr/{sample}.log",
     wrapper:
         "v7.2.0/bio/subread/featurecounts"

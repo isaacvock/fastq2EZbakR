@@ -1,8 +1,32 @@
+# Filter STAR transcriptome BAM to surviving UMI-deduplicated querynames when UMI dedup is active
+if UMI_ENABLED:
+
+    rule filter_tx_bam_umi:
+        input:
+            bam="results/align/{sample}-Aligned.toTranscriptome.out.bam",
+            qnames="results/umi_dedup/{sample}.qnames.txt",
+        output:
+            bam=temp("results/umi_dedup/{sample}-Aligned.toTranscriptome.out.bam"),
+        log:
+            "logs/filter_tx_bam_umi/{sample}.log",
+        conda:
+            "../envs/umi_tools.yaml"
+        threads: 4
+        shell:
+            """
+            if [ -s {input.qnames:q} ]; then
+                samtools view -@ {threads} -b -N {input.qnames:q} -o {output.bam:q} {input.bam:q} 1> {log:q} 2>&1
+            else
+                samtools view -@ {threads} -b -H -o {output.bam:q} {input.bam:q} 1> {log:q} 2>&1
+            fi
+            """
+
+
 # Create index for RSEM
 rule RSEM_index:
     input:
         reference_genome=config["genome"],
-        gtf=AandQ_ANNOTATION,
+        gtf=config["annotation"],
     output:
         seq="rsem_index/reference.seq",
         grp="rsem_index/reference.grp",
@@ -10,13 +34,13 @@ rule RSEM_index:
         tfa="rsem_index/reference.transcripts.fa",
         idxfa="rsem_index/reference.idx.fa",
         n2g="rsem_index/reference.n2g.idx.fa",
-    params:
-        extra="--gtf {} {}".format(
-            str(AandQ_ANNOTATION), str(config["rsem_index_params"])
-        ),
     log:
         "logs/RSEM_index/prepare-reference.log",
     threads: 20
+    params:
+        extra="--gtf {} {}".format(
+            str(config["annotation"]), str(config["rsem_index_params"])
+        ),
     wrapper:
         "v2.3.1/bio/rsem/prepare-reference"
 
@@ -24,7 +48,7 @@ rule RSEM_index:
 # Run RSEM to quantify transcript abundances
 rule RSEM:
     input:
-        bam="results/align/{sample}-Aligned.toTranscriptome.out.bam",
+        bam=TX_BAM_PATTERN,
         reference=multiext(
             "rsem_index/reference",
             ".grp",
@@ -38,15 +62,15 @@ rule RSEM:
         genes_results="results/rsem/{sample}.genes.results",
         isoforms_results="results/rsem/{sample}.isoforms.results",
         bam="results/rsem/{sample}.transcript.bam",
-    params:
-        # optional, specify if sequencing is paired-end
-        paired_end=config["PE"],
-        # includes automatic --strandedness mapping unless overridden in rsem_quant_params
-        extra=RSEM_QUANT_EXTRA,
     log:
         "logs/RSEM/{sample}.log",
     conda:
         "../envs/rsem.yaml"
     threads: 20
+    params:
+        # optional, specify if sequencing is paired-end
+        paired_end=config["PE"],
+        # includes automatic --strandedness mapping unless overridden in rsem_quant_params
+        extra=RSEM_QUANT_EXTRA,
     script:
         "../scripts/rsem/rsem-calc.py"

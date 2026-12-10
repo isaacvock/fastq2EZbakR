@@ -1,3 +1,55 @@
+## Extract UMIs prior to trimming/alignment when requested
+if UMI_EXTRACT_ACTIVE:
+    if config["PE"]:
+
+        rule umi_extract:
+            input:
+                sample=get_raw_input_fastqs,
+            output:
+                r1=temp("results/umi_extracted/{sample}.1.fastq.gz"),
+                r2=temp("results/umi_extracted/{sample}.2.fastq.gz"),
+                report="results/umi_extract/{sample}.log",
+            log:
+                "logs/umi_extract/{sample}.log",
+            conda:
+                "../envs/umi_tools.yaml"
+            threads: 1
+            params:
+                extra=UMI_EXTRACT_ARGS,
+            shell:
+                """
+                umi_tools extract {params.extra} \
+                    --stdin={input.sample[0]:q} \
+                    --stdout={output.r1:q} \
+                    --read2-in={input.sample[1]:q} \
+                    --read2-out={output.r2:q} \
+                    --log={output.report:q} 1> {log:q} 2>&1
+                """
+
+    else:
+
+        rule umi_extract:
+            input:
+                sample=get_raw_input_fastqs,
+            output:
+                r1=temp("results/umi_extracted/{sample}.1.fastq.gz"),
+                report="results/umi_extract/{sample}.log",
+            log:
+                "logs/umi_extract/{sample}.log",
+            conda:
+                "../envs/umi_tools.yaml"
+            threads: 1
+            params:
+                extra=UMI_EXTRACT_ARGS,
+            shell:
+                """
+                umi_tools extract {params.extra} \
+                    --stdin={input.sample[0]:q} \
+                    --stdout={output.r1:q} \
+                    --log={output.report:q} 1> {log:q} 2>&1
+                """
+
+
 ## Trim adapters
 if config["PE"]:
 
@@ -20,10 +72,10 @@ if config["PE"]:
             json="results/reports/{sample}.json",
         log:
             "logs/fastp/{sample}.log",
+        threads: 8
         params:
             adapters=config["fastp_adapters"],
             extra=config["fastp_parameters"],
-        threads: 8
         wrapper:
             "v2.2.1/bio/fastp"
 
@@ -40,10 +92,10 @@ else:
             json="results/reports/{sample}.1.json",
         log:
             "logs/fastp/{sample}.log",
+        threads: 8
         params:
             adapters=config["fastp_adapters"],
             extra=config["fastp_parameters"],
-        threads: 8
         wrapper:
             "v2.2.1/bio/fastp"
 
@@ -76,10 +128,10 @@ rule fastqc:
         zip="results/fastqc/{sample}_r{read}_fastqc.zip",
     log:
         "logs/fastqc/{sample}_r{read}.log",
-    params:
-        extra=config["fastqc_params"],
+    threads: 4
     resources:
         mem_mb=9000,
-    threads: 4
+    params:
+        extra=config["fastqc_params"],
     wrapper:
         "v2.2.1/bio/fastqc"

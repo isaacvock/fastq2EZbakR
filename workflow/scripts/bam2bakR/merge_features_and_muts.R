@@ -75,7 +75,37 @@ option_list <- list(
               help = "Max RAM usage to enforce in DuckDB"),
   make_option(c("--threads"), type = "integer",
               default = 1L,
-              help = "Number of DuckDB execution threads")
+              help = "Number of DuckDB execution threads"),
+  make_option(c("--counts_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to per-read mutation counts CSV(.gz)"),
+  make_option(c("--genes_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts genes CORE file"),
+  make_option(c("--exons_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts exons CORE file"),
+  make_option(c("--transcripts_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts transcripts CORE file"),
+  make_option(c("--exonbins_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts exonbins CORE file"),
+  make_option(c("--tec_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to read_to_transcripts CSV file"),
+  make_option(c("--junc_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to read_to_junctions CSV(.gz) file"),
+  make_option(c("--threeputr_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts 3'-UTR CORE file"),
+  make_option(c("--eej_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts eej CORE file"),
+  make_option(c("--eij_input"), type = "character",
+              default = NULL,
+              help = "Optional explicit path to featureCounts eij CORE file")
 )
 
 opt_parser <- OptionParser(option_list = option_list)
@@ -123,7 +153,11 @@ register_feat <- function(view, path, feat_col) {
 
 #### Register mutation counts view ####
 
-counts_path <- glue("results/counts/{opt$sample}_counts.csv.gz")
+resolve_path <- function(explicit_val, fallback_val) {
+  if (!is.null(explicit_val) && nzchar(explicit_val)) explicit_val else fallback_val
+}
+
+counts_path <- resolve_path(opt$counts_input, glue("results/counts/{opt$sample}_counts.csv.gz"))
 dbExecute(con, glue("
   CREATE OR REPLACE TEMP VIEW muts AS
     SELECT * FROM read_csv_auto(
@@ -140,31 +174,31 @@ feature_vect <- character()
 
 if (isTRUE(opt$genes)) {
   cat("Registering genes view...\n")
-  register_feat("genes", glue("./results/featurecounts_genes/{opt$sample}.s.bam.featureCounts"), "GF")
+  register_feat("genes", resolve_path(opt$genes_input, glue("./results/featurecounts_genes/{opt$sample}.s.bam.featureCounts")), "GF")
   feature_vect <- c(feature_vect, "GF")
 }
 
 if (isTRUE(opt$exons)) {
   cat("Registering exons view...\n")
-  register_feat("exons", glue("./results/featurecounts_exons/{opt$sample}.s.bam.featureCounts"), "XF")
+  register_feat("exons", resolve_path(opt$exons_input, glue("./results/featurecounts_exons/{opt$sample}.s.bam.featureCounts")), "XF")
   feature_vect <- c(feature_vect, "XF")
 }
 
 if (isTRUE(opt$transcripts)) {
   cat("Registering featureCounts transcripts view...\n")
-  register_feat("fc_transcripts", glue("./results/featurecounts_transcripts/{opt$sample}.s.bam.featureCounts"), "transcripts")
+  register_feat("fc_transcripts", resolve_path(opt$transcripts_input, glue("./results/featurecounts_transcripts/{opt$sample}.s.bam.featureCounts")), "transcripts")
   feature_vect <- c(feature_vect, "transcripts")
 }
 
 if (isTRUE(opt$exonbins)) {
   cat("Registering exonbins view...\n")
-  register_feat("exonbins", glue("./results/featurecounts_exonbins/{opt$sample}.s.bam.featureCounts"), "exon_bin")
+  register_feat("exonbins", resolve_path(opt$exonbins_input, glue("./results/featurecounts_exonbins/{opt$sample}.s.bam.featureCounts")), "exon_bin")
   feature_vect <- c(feature_vect, "exon_bin")
 }
 
 if (isTRUE(opt$frombam)) {
   cat("Registering TEC view...\n")
-  tec_path <- glue("./results/read_to_transcripts/{opt$sample}.csv")
+  tec_path <- resolve_path(opt$tec_input, glue("./results/read_to_transcripts/{opt$sample}.csv"))
   dbExecute(con, glue("
     CREATE OR REPLACE TEMP VIEW transcripts AS
       SELECT qname,
@@ -180,7 +214,7 @@ if (isTRUE(opt$frombam)) {
 
 if (isTRUE(opt$starjunc)) {
   cat("Registering junctions view...\n")
-  junc_path <- glue("./results/read_to_junctions/{opt$sample}.csv.gz")
+  junc_path <- resolve_path(opt$junc_input, glue("./results/read_to_junctions/{opt$sample}.csv.gz"))
   dbExecute(con, glue("
     CREATE OR REPLACE TEMP VIEW starjunc AS
       SELECT qname,
@@ -199,20 +233,21 @@ if (isTRUE(opt$threeputr)) {
   cat("Registering 3'-UTR view...\n")
   pe_3utr <- glue("./results/featurecounts_3utr/{opt$sample}_informative.bam.featureCounts")
   se_3utr <- glue("./results/featurecounts_3utr/{opt$sample}.s.bam.featureCounts")
-  utr_path <- if (file.exists(pe_3utr)) pe_3utr else se_3utr
+  default_utr <- if (file.exists(pe_3utr)) pe_3utr else se_3utr
+  utr_path <- resolve_path(opt$threeputr_input, default_utr)
   register_feat("threeputr", utr_path, "threepUTR")
   feature_vect <- c(feature_vect, "threepUTR")
 }
 
 if (isTRUE(opt$eej)) {
   cat("Registering eej view...\n")
-  register_feat("eej", glue("./results/featurecounts_eej/{opt$sample}.s.bam.featureCounts"), "ee_junction_id")
+  register_feat("eej", resolve_path(opt$eej_input, glue("./results/featurecounts_eej/{opt$sample}.s.bam.featureCounts")), "ee_junction_id")
   feature_vect <- c(feature_vect, "ee_junction_id")
 }
 
 if (isTRUE(opt$eij)) {
   cat("Registering eij view...\n")
-  register_feat("eij", glue("./results/featurecounts_eij/{opt$sample}.s.bam.featureCounts"), "ei_junction_id")
+  register_feat("eij", resolve_path(opt$eij_input, glue("./results/featurecounts_eij/{opt$sample}.s.bam.featureCounts")), "ei_junction_id")
   feature_vect <- c(feature_vect, "ei_junction_id")
 }
 

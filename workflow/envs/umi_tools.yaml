@@ -1,0 +1,9 @@
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python =3.11.13
+  - pysam =0.23.3
+  - samtools =1.22.1
+  - umi_tools =1.1.6

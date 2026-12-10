@@ -39,6 +39,7 @@
 !.test/scripts/check_threeputr_output.R
 !.test/scripts/test_flatten_annotation.py
 !.test/scripts/test_snp_sample_selection.py
+!.test/scripts/test_nrseq_upgrades.py
 !.test/scripts/check_workflow_output.py
 !.test/configs/
 !.test/configs/*

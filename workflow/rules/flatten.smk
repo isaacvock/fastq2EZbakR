@@ -4,13 +4,13 @@ rule flatten:
         gtf=config["annotation"],
     output:
         flatgtf=config["flat_annotation"],
-    params:
-        pythonscript=workflow.source_path("../scripts/flatten/flatten_annotation.py"),
     log:
         "logs/flatten/flatten.log",
     conda:
         "../envs/full.yaml"
     threads: 1
+    params:
+        pythonscript=workflow.source_path("../scripts/flatten/flatten_annotation.py"),
     shell:
         """
         python {params.pythonscript:q} -g {input.gtf:q} -o {output.flatgtf:q} 1> {log:q} 2>&1

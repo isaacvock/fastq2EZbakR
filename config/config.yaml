@@ -173,10 +173,6 @@ use_exons_only: True
 
 # Skip adapter trimming?
   # If True, will skip fastp step.
-  # NOTE: Mutation calling intentionally does NOT mask mutations near read ends (minDist),
-  # because masking mutations without masking reference bases deflates mutation rates.
-  # Instead, rely on upstream trimming (fastp) to remove adapters, low-quality tails,
-  # or biased read-end cycles (e.g., via `--trim_front1` / `--trim_tail1` in fastp_parameters).
 skip_trimming: False
 
 
@@ -194,9 +190,18 @@ flat_annotation: "data/annotation/flat.gtf"
 minqual: 62
 
 
-# Are you using the Windows subsystem for Linux?
-  # Due to a bug in STAR/GNU parallel, tracks have to be created iteratively if this is the case
-WSL: False
+# Minimum distance (in bp) from either aligned read end required to count a base
+  # 0 = keep all aligned bases (default; rely on fastp trimming).
+  # Setting e.g. 5 excludes the outer 5 aligned bases from BOTH mutation counts and
+  # mutable reference nucleotide denominators (nT, nA, nC, nG).
+min_end_distance: 0
+
+
+# How overlapping paired-end mate calls are resolved when mates disagree:
+  # "quality_first": higher Phred quality wins; ties break by distance from read end,
+  #                  then conservatively toward the reference allele (default).
+  # "prefer_mutant": legacy tie-breaking preferring mutant calls passing minqual.
+mut_overlap_mode: "quality_first"
 
 
 # Track site-specific mutational content?
@@ -205,6 +210,20 @@ mutpos: False
 
 # Make colored sequencing tracks?
 make_tracks: True
+
+
+# Format for mutation-stratified sequencing tracks (only relevant if make_tracks == True)
+  # "tdf": IGV .tdf files in results/tracks/ with embedded color headers (default for backwards compatibility)
+  # "bigwig": stranded .bw files + pre-overlaid color-graded igv_session.xml in results/tracks/bigwig/
+  # "both": emit .tdf in results/tracks/ and .bw (+ igv_session.xml) in results/tracks/bigwig/
+track_format: "tdf"
+
+
+# Optional IGV genome identifier written to results/tracks/bigwig/igv_session.xml
+  # Leave empty ("") to infer standard IGV assembly IDs (e.g. hg38, mm39, dm6) from `genome`
+  # and omit the attribute when unknown (keeping whichever genome is currently active in IGV).
+  # Set to "none" to always omit the genome attribute, or e.g. "hg38" to specify explicitly.
+igv_genome: ""
 
 
 # Use RSEM to quantify transcript isoform abundances?
@@ -269,10 +288,6 @@ coverage_cutoff: 25
 # -d parameter of bedtools cluster: maximum gap between neighboring intervals.
 # Chaining can produce clusters wider than this distance.
 bedtools_cluster_distance: 100
-
-
-### Deeptools bamCoverage parameters
-deeptools_params: ""
 
 
 
@@ -486,13 +501,32 @@ junction_annotation_params: ""
 multiqc_extra: ""
 
 
-##############################
-##### DEFUNCT PARAMETERS #####
-##############################
-# These currently do nothing, but might come back in future releases
+##### UMI EXTRACTION & DEDUPLICATION PARAMETERS #####
+  # Lightweight per-sample UMI extraction (umi_tools extract) and BAM deduplication (umi_tools dedup).
 
-quantify_premRNA: False
-remove_tags: False
+# Enable UMI-aware BAM deduplication?
+umi_enabled: False
+
+# Extract UMIs from raw FASTQs with umi_tools extract prior to trimming/alignment?
+  # Set to False if UMIs are already encoded in read QNAMEs (including bam2bakr mode).
+umi_extract: True
+
+# Extraction method ("string" or "regex") and Read 1 / Read 2 patterns
+  # Example string pattern for an 8-nt 5' Read 1 UMI: "NNNNNNNN"
+umi_extract_method: "string"
+umi_pattern: ""
+umi_pattern2: ""
+umi_3prime: False
+umi_extract_extra: ""
+
+# Regular expression with a named (?P<umi>...) group matching QNAME-encoded UMIs
+umi_qname_regex: "_(?P<umi>[ACGTN]+)$"
+
+# umi_tools dedup settings ("directional", "unique", "adjacency", "cluster", or "percentile")
+umi_dedup_method: "directional"
+umi_edit_distance: 1
+umi_spliced_is_unique: True
+umi_dedup_extra: ""
 
 
 ##### LINKS TO SNAKEMAKE WRAPPERS USED #####
