@@ -30,6 +30,7 @@ def _load_script(mod_name, rel_path):
     full_path = os.path.join(REPO_ROOT, rel_path)
     spec = importlib.util.spec_from_file_location(mod_name, full_path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -47,6 +48,14 @@ nrseq_qc = _load_script(
 qname_umi = _load_script(
     "qname_umi_to_rx",
     os.path.join("workflow", "scripts", "preprocess", "qname_umi_to_rx.py"),
+)
+tx_assign = _load_script(
+    "transcript_assignment",
+    os.path.join("workflow", "scripts", "features", "transcript_assignment.py"),
+)
+genome_tec = _load_script(
+    "genome_tec_assignment",
+    os.path.join("workflow", "scripts", "features", "genome_tec_assignment.py"),
 )
 
 
@@ -383,9 +392,144 @@ def test_tracks_bigwig_igv_session_and_nrseq_qc():
             assert rec.get_tag("RX") == "ACGTACGT"
 
 
+def test_parallel_tec_assignment():
+    with tempfile.TemporaryDirectory(prefix="nrseq_tec_") as tmp:
+        # 1) Verify flag_lut agrees with is_sense_transcriptome_alignment across all flags & strands
+        for strand in ("reverse", "forward", "unstranded"):
+            lut = tx_assign.build_flag_lut(strand)
+            for flag in range(256):
+                seg = pysam.AlignedSegment()
+                seg.flag = flag
+                if flag & 0x4:
+                    assert lut[flag] == 0
+                else:
+                    expected = (
+                        1
+                        if tx_assign.is_sense_transcriptome_alignment(seg, strand)
+                        else -1
+                    )
+                    assert lut[flag] == expected
+
+        # 2) Multi-BGZF-block RSEM & STAR transcriptome BAMs (single-thread vs 4-worker parallel)
+        tx_refs = [f"ENST{i:08d}" for i in range(1, 25)]
+        header = {
+            "HD": {"VN": "1.6", "SO": "unsorted"},
+            "SQ": [{"SN": name, "LN": 2000} for name in tx_refs],
+        }
+        rsem_bam = os.path.join(tmp, "rsem_tx.bam")
+        star_bam = os.path.join(tmp, "star_tx.bam")
+        seq = "A" * 100
+        quals = pysam.qualitystring_to_array("I" * 100)
+
+        with pysam.AlignmentFile(rsem_bam, "wb", header=header) as r_out, pysam.AlignmentFile(
+            star_bam, "wb", header=header
+        ) as s_out:
+            for idx in range(1200):
+                qname = f"frag_{idx:05d}"
+                tids = [idx % 20, (idx % 20) + 1, (idx % 20) + 2]
+                zws = [0.7, 0.0, 0.3]
+                # Make every 10th read antisense (incompatible under reverse strandedness)
+                f1, f2 = (99, 147) if (idx % 10 == 9) else (83, 163)
+                for tid, zw in zip(tids, zws):
+                    for flg, pos in ((f1, 50), (f2, 150)):
+                        seg = pysam.AlignedSegment(r_out.header)
+                        seg.query_name = qname
+                        seg.query_sequence = seq
+                        seg.flag = flg
+                        seg.reference_id = tid
+                        seg.reference_start = pos
+                        seg.mapping_quality = 255
+                        seg.cigar = ((0, 100),)
+                        seg.next_reference_id = tid
+                        seg.next_reference_start = 150 if pos == 50 else 50
+                        seg.template_length = 200 if pos == 50 else -200
+                        seg.query_qualities = quals
+                        s_out.write(seg)
+                        seg.set_tag("ZW", float(zw), value_type="f")
+                        r_out.write(seg)
+
+        for label, b_path, expect_zw_filter in (
+            ("rsem", rsem_bam, True),
+            ("star", star_bam, False),
+        ):
+            out_t1 = os.path.join(tmp, f"{label}_t1.csv")
+            out_t4 = os.path.join(tmp, f"{label}_t4.csv")
+            tx_assign.run_transcript_assignment(
+                b_path, out_t1, strandedness="reverse", threads=1
+            )
+            tx_assign.run_transcript_assignment(
+                b_path,
+                out_t4,
+                strandedness="reverse",
+                threads=4,
+                min_parallel_bytes=1,
+            )
+            with open(out_t1, "r", encoding="utf-8") as f1_h, open(
+                out_t4, "r", encoding="utf-8"
+            ) as f4_h:
+                txt1 = f1_h.read()
+                txt4 = f4_h.read()
+            assert txt1 == txt4, f"Parallel mismatch for {label}"
+            rows = list(csv.DictReader(txt1.splitlines()))
+            # 10% antisense fragments excluded -> 1080 sense fragments survive
+            assert len(rows) == 1080
+            first_tecs = rows[0]["bamfile_transcripts"].split("+")
+            assert len(first_tecs) == (2 if expect_zw_filter else 3)
+
+        # 3) Multi-worker genome_tec_assignment parity check
+        gtf_p = os.path.join(tmp, "mini.gtf")
+        with open(gtf_p, "w", encoding="utf-8", newline="\n") as gfh:
+            gfh.write(
+                'chr1\tsrc\tgene\t101\t900\t.\t+\t.\tgene_id "G1";\n'
+                'chr1\tsrc\texon\t101\t300\t.\t+\t.\tgene_id "G1"; transcript_id "TX_A";\n'
+                'chr1\tsrc\texon\t501\t900\t.\t+\t.\tgene_id "G1"; transcript_id "TX_A";\n'
+                'chr1\tsrc\texon\t101\t900\t.\t+\t.\tgene_id "G1"; transcript_id "TX_B";\n'
+            )
+        g_bam = os.path.join(tmp, "genome.s.bam")
+        g_hdr = {"HD": {"VN": "1.6", "SO": "queryname"}, "SQ": [{"SN": "chr1", "LN": 5000}]}
+        with pysam.AlignmentFile(g_bam, "wb", header=g_hdr) as gout:
+            for idx in range(1200):
+                qn = f"gfrag_{idx:05d}"
+                seg = pysam.AlignedSegment(gout.header)
+                seg.query_name = qn
+                seg.query_sequence = seq
+                seg.flag = 16  # reverse SE -> '+' RNA
+                seg.reference_id = 0
+                seg.mapping_quality = 255
+                seg.query_qualities = quals
+                if idx % 2 == 0:
+                    # Unspliced inside 150..250 -> fits both TX_A and TX_B
+                    seg.reference_start = 150
+                    seg.cigar = ((0, 100),)
+                else:
+                    # Spliced 250..300 + 200N + 500..550 -> fits only TX_A
+                    seg.reference_start = 250
+                    seg.cigar = ((0, 50), (3, 200), (0, 50))
+                gout.write(seg)
+
+        g_t1 = os.path.join(tmp, "g_t1.csv")
+        g_t4 = os.path.join(tmp, "g_t4.csv")
+        genome_tec.run_genome_tec_assignment(
+            g_bam, gtf_p, g_t1, strandedness="reverse", threads=1
+        )
+        genome_tec.run_genome_tec_assignment(
+            g_bam,
+            gtf_p,
+            g_t4,
+            strandedness="reverse",
+            threads=4,
+            min_parallel_bytes=1,
+        )
+        with open(g_t1, "r", encoding="utf-8") as fh1, open(
+            g_t4, "r", encoding="utf-8"
+        ) as fh4:
+            assert fh1.read() == fh4.read()
+
+
 def run_all():
     test_quality_first_and_min_end_distance()
     test_tracks_bigwig_igv_session_and_nrseq_qc()
+    test_parallel_tec_assignment()
     print("test_nrseq_upgrades.py: all tests passed.", flush=True)
 
 

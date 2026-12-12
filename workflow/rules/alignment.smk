@@ -25,7 +25,7 @@ if config["aligner"] == "star":
                 "../scripts/alignment/star-index.py"
 
     # Align with STAR
-    if config["PE"]:
+    if config["PE"] and STAR_PRODUCES_TX_BAM:
 
         rule align:
             input:
@@ -38,7 +38,63 @@ if config["aligner"] == "star":
                 log="results/align/{sample}-Log.out",
                 log_progress="results/align/{sample}-Log.progress.out",
                 log_final="results/align/{sample}-Log.final.out",
-                aln_tx="results/align/{sample}-Aligned.toTranscriptome.out.bam",
+                aln_tx=temp("results/align/{sample}-Aligned.toTranscriptome.out.bam"),
+            log:
+                "logs/align/{sample}_star.log",
+            conda:
+                "../envs/star.yaml"
+            threads: 24
+            params:
+                reads_per_gene=lambda wc: "GeneCounts" in STAR_EXTRA,
+                chim_junc=lambda wc: "--chimOutType Junctions" in STAR_EXTRA,
+                idx=lambda wc, input: input.index,
+                extra=STAR_EXTRA,
+                out_reads_per_gene="results/align/{sample}-ReadsPerGene.out.tab",
+                out_chim_junc="results/align/{sample}-Chimeric.out.junction",
+            script:
+                "../scripts/alignment/star-align.py"
+
+    elif config["PE"]:
+
+        rule align:
+            input:
+                fq1=get_fastq_r1,
+                fq2=get_fastq_r2,
+                index=config["indices"],
+            output:
+                aln="results/align/{sample}.bam",
+                sj="results/align/{sample}-SJ.out.tab",
+                log="results/align/{sample}-Log.out",
+                log_progress="results/align/{sample}-Log.progress.out",
+                log_final="results/align/{sample}-Log.final.out",
+            log:
+                "logs/align/{sample}_star.log",
+            conda:
+                "../envs/star.yaml"
+            threads: 24
+            params:
+                reads_per_gene=lambda wc: "GeneCounts" in STAR_EXTRA,
+                chim_junc=lambda wc: "--chimOutType Junctions" in STAR_EXTRA,
+                idx=lambda wc, input: input.index,
+                extra=STAR_EXTRA,
+                out_reads_per_gene="results/align/{sample}-ReadsPerGene.out.tab",
+                out_chim_junc="results/align/{sample}-Chimeric.out.junction",
+            script:
+                "../scripts/alignment/star-align.py"
+
+    elif STAR_PRODUCES_TX_BAM:
+
+        rule align:
+            input:
+                fq1=get_fastq_r1,
+                index=config["indices"],
+            output:
+                aln="results/align/{sample}.bam",
+                sj="results/align/{sample}-SJ.out.tab",
+                log="results/align/{sample}-Log.out",
+                log_progress="results/align/{sample}-Log.progress.out",
+                log_final="results/align/{sample}-Log.final.out",
+                aln_tx=temp("results/align/{sample}-Aligned.toTranscriptome.out.bam"),
             log:
                 "logs/align/{sample}_star.log",
             conda:
@@ -66,7 +122,6 @@ if config["aligner"] == "star":
                 log="results/align/{sample}-Log.out",
                 log_progress="results/align/{sample}-Log.progress.out",
                 log_final="results/align/{sample}-Log.final.out",
-                aln_tx="results/align/{sample}-Aligned.toTranscriptome.out.bam",
             log:
                 "logs/align/{sample}_star.log",
             conda:

@@ -5,6 +5,7 @@ __license__ = "MIT"
 
 
 import os
+import shutil
 import tempfile
 from snakemake.shell import shell
 
@@ -71,17 +72,23 @@ with tempfile.TemporaryDirectory() as tmpdir:
         " {log}"
     )
 
-    if snakemake.params.get("reads_per_gene"):
-        shell("cat {tmpdir}/ReadsPerGene.out.tab > {snakemake.params.out_reads_per_gene:q}")
-    if snakemake.params.get("chim_junc"):
-        shell("cat {tmpdir}/Chimeric.out.junction > {snakemake.params.out_chim_junc:q}")
-    if snakemake.output.get("sj"):
-        shell("cat {tmpdir}/SJ.out.tab > {snakemake.output.sj:q}")
-    if snakemake.output.get("log"):
-        shell("cat {tmpdir}/Log.out > {snakemake.output.log:q}")
-    if snakemake.output.get("log_progress"):
-        shell("cat {tmpdir}/Log.progress.out > {snakemake.output.log_progress:q}")
-    if snakemake.output.get("log_final"):
-        shell("cat {tmpdir}/Log.final.out > {snakemake.output.log_final:q}")
+    def _move_out(src_name, dst_path):
+        dst_dir = os.path.dirname(os.path.abspath(dst_path))
+        if dst_dir:
+            os.makedirs(dst_dir, exist_ok=True)
+        shutil.move(os.path.join(tmpdir, src_name), dst_path)
 
-    shell("cat {tmpdir}/Aligned.toTranscriptome.out.bam > {snakemake.output.aln_tx:q}")
+    if snakemake.params.get("reads_per_gene"):
+        _move_out("ReadsPerGene.out.tab", snakemake.params.out_reads_per_gene)
+    if snakemake.params.get("chim_junc"):
+        _move_out("Chimeric.out.junction", snakemake.params.out_chim_junc)
+    if snakemake.output.get("sj"):
+        _move_out("SJ.out.tab", snakemake.output.sj)
+    if snakemake.output.get("log"):
+        _move_out("Log.out", snakemake.output.log)
+    if snakemake.output.get("log_progress"):
+        _move_out("Log.progress.out", snakemake.output.log_progress)
+    if snakemake.output.get("log_final"):
+        _move_out("Log.final.out", snakemake.output.log_final)
+    if snakemake.output.get("aln_tx"):
+        _move_out("Aligned.toTranscriptome.out.bam", snakemake.output.aln_tx)
