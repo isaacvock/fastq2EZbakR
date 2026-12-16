@@ -374,7 +374,7 @@ if config.get("final_output", {}).get("arrow", False):
             "logs/merge_features_and_muts/{sample}.log",
         conda:
             "../envs/merge.yaml"
-        threads: 32
+        threads: 8
         params:
             genes_included=config.get("features").get("genes", True),
             exons_included=config.get("features").get("exons", True),
@@ -417,7 +417,7 @@ else:
             "logs/merge_features_and_muts/{sample}.log",
         conda:
             "../envs/merge.yaml"
-        threads: 32
+        threads: 8
         params:
             genes_included=config.get("features").get("genes", True),
             exons_included=config.get("features").get("exons", True),

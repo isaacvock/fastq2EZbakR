@@ -119,21 +119,63 @@ sql_path <- function(p) {
 }
 
 
-# Ephemeral DuckDB setup (spills safely to disk if MaxMem is exceeded, cleaned on exit) ----
+# Ephemeral DuckDB setup (spills safely to output filesystem if MaxMem is exceeded) ----
 
-tmp_db_dir <- tempfile(pattern = paste0("duckdb_", opt$sample, "_"))
+parse_max_mem_gb <- function(raw_mem) {
+  if (is.null(raw_mem) || !nzchar(trimws(raw_mem))) return(8.0)
+  s <- toupper(trimws(raw_mem))
+  m <- regexec("^([0-9]+(?:\\.[0-9]+)?)\\s*([KMGT]I?B?)?$", s)
+  parts <- regmatches(s, m)[[1]]
+  if (length(parts) < 2L) return(8.0)
+  val <- as.numeric(parts[2])
+  unit <- if (length(parts) >= 3L) parts[3] else "B"
+  mult <- switch(unit,
+    "T" = 1000.0, "TB" = 1000.0, "TIB" = 1024.0,
+    "G" = 1.0,    "GB" = 1.0,    "GIB" = 1.073741824,
+    "M" = 1e-3,   "MB" = 1e-3,   "MIB" = 1.048576e-3,
+    "K" = 1e-6,   "KB" = 1e-6,   "KIB" = 1.024e-6,
+    1e-9
+  )
+  val * mult
+}
+
+anchor_out <- if (!is.null(opt$cBoutput) && nzchar(opt$cBoutput)) {
+  opt$cBoutput
+} else if (!is.null(opt$Arrowoutput) && nzchar(opt$Arrowoutput)) {
+  opt$Arrowoutput
+} else if (!is.null(opt$cUPoutput) && nzchar(opt$cUPoutput)) {
+  opt$cUPoutput
+} else {
+  NULL
+}
+scratch_parent <- if (!is.null(anchor_out)) dirname(anchor_out) else tempdir()
+dir.create(scratch_parent, recursive = TRUE, showWarnings = FALSE)
+
+tmp_db_dir <- tempfile(pattern = paste0(".duckdb_", opt$sample, "_"), tmpdir = scratch_parent)
 dir.create(tmp_db_dir, recursive = TRUE, showWarnings = FALSE)
 db_path <- file.path(tmp_db_dir, paste0(opt$sample, ".duckdb"))
 
 con <- dbConnect(duckdb(), dbdir = db_path, read_only = FALSE)
-on.exit({
-  try(dbDisconnect(con, shutdown = TRUE), silent = TRUE)
-  unlink(tmp_db_dir, recursive = TRUE, force = TRUE)
-}, add = TRUE)
+cleanup_duckdb <- local({
+  cleaned <- FALSE
+  function(...) {
+    if (!cleaned) {
+      cleaned <<- TRUE
+      try(dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+      unlink(tmp_db_dir, recursive = TRUE, force = TRUE)
+    }
+  }
+})
+reg.finalizer(environment(), cleanup_duckdb, onexit = TRUE)
+
+req_threads <- max(1L, as.integer(opt$threads))
+mem_thread_cap <- max(1L, as.integer(floor(parse_max_mem_gb(opt$MaxMem) / 3.0)))
+eff_threads <- min(req_threads, mem_thread_cap)
 
 dbExecute(con, glue("SET memory_limit='{opt$MaxMem}';"))
-dbExecute(con, glue("SET threads={max(1L, as.integer(opt$threads))};"))
+dbExecute(con, glue("SET threads={eff_threads};"))
 dbExecute(con, glue("SET temp_directory='{sql_path(tmp_db_dir)}';"))
+dbExecute(con, "SET preserve_insertion_order=false;")
 
 
 register_feat <- function(view, path, feat_col) {
@@ -427,3 +469,5 @@ if (!is.null(opt$cUPoutput) && nzchar(opt$cUPoutput)) {
     write.csv(tibble(), file = opt$cUPoutput)
   }
 }
+
+cleanup_duckdb()
