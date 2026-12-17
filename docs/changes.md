@@ -1,5 +1,37 @@
 ## Release Notes
 
+### Version 1.1.1
+
+`v1.1.1` is a performance, memory, and usability patch focused on making `fastq2EZbakR` faster, lighter on disk, and much more reliable on deeply sequenced libraries (>100M reads per sample), with no changes to pipeline outputs or configuration backwards compatibility.
+
+- **Dramatically lower RAM usage on deep libraries**
+  - **Track generation (`maketdf`):** Reworked BigWig and TDF track building to stream one chromosome at a time using compact arrays instead of holding whole-genome Python structures in memory alongside `igvtools`. This cuts peak RAM by >10x and speeds up track generation by ~1.6x.
+  - **Feature and mutation merging (`merge_features_and_muts`):** Fixed a DuckDB join-ordering bottleneck on `.csv.gz` inputs, scaled worker threads to `max_merge_mem`, moved temporary spill files out of `/tmp` onto the output filesystem, and added automatic read-name hash-bucketing when inputs are large relative to `max_merge_mem`. Even 150M–300M+ read libraries now merge reliably within modest memory limits (`8G`–`16G`).
+
+- **Much faster isoform / TEC assignment (`read_to_transcripts`)**
+  - Parallelized transcript equivalence class (TEC) assignment across cores for both transcriptome-BAM (`STAR` / `RSEM`) and genome-BAM (`HISAT-3N`, `HISAT2`, `bam2bakr`) modes, turning a major multi-hour bottleneck on large datasets into a few minutes.
+
+- **Reduced temporary disk footprint**
+  - Intermediate `STAR` and `RSEM` transcriptome BAMs are now marked temporary and cleaned up automatically once downstream steps finish.
+  - `STAR` skips generating transcriptome BAMs altogether when neither `RSEM` nor transcriptome-mode TECs need them, and `RSEM` skips writing its posterior transcript BAM (`--no-bam-output`) unless required for TEC assignment.
+
+- **Improved BigWig & IGV session output**
+  - BigWig tracks are now written to their own `results/tracks/bigwig/` subdirectory so they never clutter `.tdf` files in `results/tracks/`.
+  - Generated `igv_session.xml` files now pre-overlay and color-code mutation bins per sample and strand (matching the classic `.tdf` aesthetic) and use portable IGV assembly IDs (e.g., `hg38`, configurable via `igv_genome`) instead of cluster-specific FASTA paths.
+
+
+### Version 1.1.0
+
+Improves mutation-calling accuracy, speeds up genome browser track generation, adds built-in labeling quality control and UMI support, and streamlines pipeline configuration while remaining backwards-compatible with v1.0.0 configs.
+
+* **More accurate mutation calling in paired-end overlaps (`mut_overlap_mode`):** When Read 1 and Read 2 overlap and disagree on a base, the pipeline now trusts the read with the higher base-quality score instead of automatically favoring the mutated base. This slightly reduces false-positive mutation calls while keeping the v1.0.0 behavior available (`"prefer_mutant"`).
+* **Unbiased read-end filtering (`min_end_distance`):** Added an option to ignore bases near the ends of aligned reads (default `0`), and fixed a bug where ignored end bases were still counted toward the total number of mutable bases in a read—preventing artificial underestimation of mutation rates when end-trimming is used.
+* **Faster browser tracks + BigWig and one-click IGV sessions (`track_format`):** Rebuilt genome browser track generation to run in a single pass with far fewer temporary files. Standard `.tdf` output remains the default, with new `"bigwig"` and `"both"` options that generate `.bw` files alongside a ready-to-open `igv_session.xml` file with color-graded mutation layers pre-arranged.
+* **NR-seq summary plots in MultiQC:** MultiQC reports now automatically include nucleotide-recoding metrics—such as overall mutation spectra (to confirm label specificity against unlabeled controls), fraction of labeled reads, mutations-per-read distributions, masked SNP counts, and feature assignment rates.
+* **Optional UMI deduplication (`umi_enabled`):** Added lightweight per-sample UMI barcode extraction and PCR duplicate removal via `umi_tools`, supporting both raw FASTQ extraction and UMIs already embedded in read names.
+* **Cleaner configuration:** Removed obsolete, non-functional config flags and unused helper scripts, adding clear warnings if deprecated settings are detected so existing config files continue to work smoothly.
+
+
 ### Version 1.0.0
 
 Major new features, performance improvements, and bug fixes:
