@@ -12,6 +12,7 @@ import argparse
 from bisect import bisect_right
 import csv
 import gzip
+import io
 import multiprocessing as mp
 import os
 import shutil
@@ -24,6 +25,8 @@ import pysam
 
 BIN_SHIFT = 14  # 16,384 bp spatial index bins
 MIN_PARALLEL_BAM_BYTES = 2 * 1024 * 1024
+SIG_CACHE_MAX_ENTRIES = 262_144
+WRITE_BUF_LINES = 16_384
 
 _GLOBAL_TX_INDEX = None
 
@@ -63,12 +66,18 @@ def normalize_strandedness(strandedness):
     }
     if norm not in mapping:
         raise ValueError(
-            f"Unsupported strandedness '{strandedness}'. Expected 'reverse', 'yes'/'forward', or 'no'."
+            f"Unsupported strandedness '{strandedness}'. "
+            "Expected 'reverse', 'yes'/'forward', or 'no'."
         )
     return mapping[norm]
 
 
 def _extract_transcript_id(attr_field):
+    _, sep, tail = attr_field.partition('transcript_id "')
+    if sep:
+        end_q = tail.find('"')
+        if end_q >= 0:
+            return tail[:end_q]
     for raw_item in attr_field.split(";"):
         item = raw_item.strip()
         if not item:
@@ -89,19 +98,19 @@ def load_transcript_index(gtf_path, end_overhang=2):
     opener = (
         (lambda p: gzip.open(p, "rt", encoding="utf-8"))
         if str(gtf_path).endswith(".gz")
-        else (lambda p: open(p, "r", encoding="utf-8"))
+        else (lambda p: open(p, "r", encoding="utf-8", buffering=8 * 1024 * 1024))
     )
 
     raw_exons = {}
     with opener(gtf_path) as fh:
         for line in fh:
-            if not line or line[0] == "#":
+            if not line or line[0] == "#" or "\texon\t" not in line:
                 continue
-            fields = line.rstrip("\n").split("\t")
+            fields = line.rstrip("\r\n").split("\t", 8)
             if len(fields) < 9 or fields[2] != "exon":
                 continue
             strand = fields[6]
-            if strand not in ("+", "-"):
+            if strand != "+" and strand != "-":
                 continue
             tx_id = _extract_transcript_id(fields[8])
             if not tx_id:
@@ -119,21 +128,29 @@ def load_transcript_index(gtf_path, end_overhang=2):
                 ex_list.append((start_0, end_0))
 
     bins_by_cs = {}
+    empty_introns = frozenset()
     for (chrom, strand, tx_id), ex_list in raw_exons.items():
-        ex_list.sort()
-        merged = [ex_list[0]]
-        for s, e in ex_list[1:]:
-            prev_s, prev_e = merged[-1]
-            if s <= prev_e:
-                if e > prev_e:
-                    merged[-1] = (prev_s, e)
-            else:
-                merged.append((s, e))
+        if len(ex_list) > 1:
+            ex_list.sort()
+            merged = [ex_list[0]]
+            for s, e in ex_list[1:]:
+                prev_s, prev_e = merged[-1]
+                if s <= prev_e:
+                    if e > prev_e:
+                        merged[-1] = (prev_s, e)
+                else:
+                    merged.append((s, e))
+        else:
+            merged = ex_list
 
         exon_starts = tuple(s for s, _ in merged)
         exon_ends = tuple(e for _, e in merged)
-        introns = frozenset(
-            (exon_ends[i], exon_starts[i + 1]) for i in range(len(merged) - 1)
+        introns = (
+            frozenset(
+                (exon_ends[i], exon_starts[i + 1]) for i in range(len(merged) - 1)
+            )
+            if len(merged) > 1
+            else empty_introns
         )
         model = TranscriptModel(tx_id, exon_starts, exon_ends, introns, end_overhang)
 
@@ -154,11 +171,7 @@ def _parse_bgzf_block_at(data, offset):
     n = len(data)
     if offset + 28 > n:
         return None
-    if (
-        data[offset] != 0x1F
-        or data[offset + 1] != 0x8B
-        or data[offset + 2] != 0x08
-    ):
+    if data[offset] != 0x1F or data[offset + 1] != 0x8B or data[offset + 2] != 0x08:
         return None
     flg = data[offset + 3]
     if (flg & 0x04) == 0 or (flg & 0xE0) != 0:
@@ -261,8 +274,8 @@ def _is_valid_bam_record(ubuf, pos, ref_lengths):
     rname_bytes = ubuf[pos + 36 : pos + 36 + l_read_name]
     if rname_bytes[-1] != 0:
         return None
-    for b in rname_bytes[:-1]:
-        if b < 33 or b > 126:
+    for b_val in rname_bytes[:-1]:
+        if b_val < 33 or b_val > 126:
             return None
 
     if n_cigar_op > 0:
@@ -377,7 +390,7 @@ def _find_voffset_near(fh, file_size, min_block_offset, target_byte, ref_lengths
     return None
 
 
-def compute_bam_chunks(bam_path, threads):
+def compute_bam_chunks(bam_path, threads, min_parallel_bytes=MIN_PARALLEL_BAM_BYTES):
     with pysam.AlignmentFile(bam_path, "rb") as sf:
         first_voff = sf.tell()
         try:
@@ -387,7 +400,7 @@ def compute_bam_chunks(bam_path, threads):
         ref_lengths = list(sf.lengths)
 
     file_size = os.path.getsize(bam_path)
-    if threads <= 1 or file_size < MIN_PARALLEL_BAM_BYTES:
+    if threads <= 1 or file_size < min_parallel_bytes:
         return [(first_voff, None)], False
 
     min_block_offset = (first_voff >> 16) + 1
@@ -396,7 +409,9 @@ def compute_bam_chunks(bam_path, threads):
     with open(bam_path, "rb") as fh, pysam.AlignmentFile(bam_path, "rb") as verify_sf:
         for k in range(1, threads):
             target = (k * file_size) // threads
-            voff = _find_voffset_near(fh, file_size, min_block_offset, target, ref_lengths)
+            voff = _find_voffset_near(
+                fh, file_size, min_block_offset, target, ref_lengths
+            )
             if voff is None or voff <= split_voffs[-1]:
                 continue
             try:
@@ -427,6 +442,39 @@ def _infer_rna_strand(read, norm_strand):
     else:
         same = norm_strand == "forward"
     return aligned_strand if same else ("-" if aligned_strand == "+" else "+")
+
+
+def _build_genome_strand_lut(norm_strand):
+    """
+    Precompute a 256-entry lookup table mapping `flag & 0xFF` to:
+      '+' / '-' -> inferred RNA strand
+      'U'       -> unstranded (check both '+' and '-')
+      None      -> unmapped (`0x4`) or paired without R1/R2 bit set
+    """
+    lut = []
+    for flag in range(256):
+        if flag & 0x4:
+            lut.append(None)
+            continue
+        if norm_strand == "unstranded":
+            lut.append("U")
+            continue
+        aligned_neg = bool(flag & 0x10)
+        if flag & 0x1:
+            if flag & 0x40:
+                same = norm_strand == "forward"
+            elif flag & 0x80:
+                same = norm_strand == "reverse"
+            else:
+                lut.append(None)
+                continue
+        else:
+            same = norm_strand == "forward"
+        if same:
+            lut.append("-" if aligned_neg else "+")
+        else:
+            lut.append("+" if aligned_neg else "-")
+    return tuple(lut)
 
 
 def _extract_blocks_and_introns(read, out_blocks, out_introns):
@@ -529,6 +577,18 @@ def _assign_group_tecs(valid_reads, tx_index, norm_strand, end_overhang):
     return matched_tx if matched_tx else None
 
 
+def _quote_csv_row(qname, tec_str):
+    sio = io.StringIO()
+    csv.writer(sio, lineterminator="\n").writerow([qname, tec_str])
+    return sio.getvalue()
+
+
+def _format_row(qname, tec_str):
+    if "," in qname or '"' in qname or "," in tec_str or '"' in tec_str:
+        return _quote_csv_row(qname, tec_str)
+    return f"{qname},{tec_str}\n"
+
+
 def _init_pool_worker(gtf_path, end_overhang):
     global _GLOBAL_TX_INDEX
     if _GLOBAL_TX_INDEX is None:
@@ -544,15 +604,24 @@ def _process_chunk_worker(task):
         part_path,
         norm_strand,
         end_overhang,
+        write_header,
     ) = task
 
     tx_index = _GLOBAL_TX_INDEX
     assert tx_index is not None
+    strand_lut = _build_genome_strand_lut(norm_strand)
+    sig_cache = {}
 
     with pysam.AlignmentFile(bam_path, "rb") as sf, open(
-        part_path, "w", newline="\n", encoding="utf-8"
+        part_path, "w", newline="\n", encoding="utf-8", buffering=4 * 1024 * 1024
     ) as out_fh:
-        wr = csv.writer(out_fh, lineterminator="\n")
+        if write_header:
+            out_fh.write("qname,bamfile_transcripts\n")
+
+        ref_names = sf.references
+        bins_plus = [tx_index.get((chrom, "+")) for chrom in ref_names]
+        bins_minus = [tx_index.get((chrom, "-")) for chrom in ref_names]
+
         sf.seek(start_voff)
 
         first_rec = None
@@ -583,12 +652,105 @@ def _process_chunk_worker(task):
             except StopIteration:
                 return
 
+        def eval_and_emit(qname_str, grp, out_buf):
+            # 0x904 = 0x4 (unmapped) | 0x100 (secondary) | 0x800 (supplementary)
+            valid = [r for r in grp if (r.flag & 0x904) == 0 and r.reference_id >= 0]
+            if not valid:
+                return
+            tid0 = valid[0].reference_id
+            for r in valid[1:]:
+                if r.reference_id != tid0:
+                    return
+
+            s0 = strand_lut[valid[0].flag & 0xFF]
+            if s0 is None:
+                return
+            for r in valid[1:]:
+                if strand_lut[r.flag & 0xFF] != s0:
+                    return
+
+            blocks = []
+            introns = set()
+            for r in valid:
+                _extract_blocks_and_introns(r, blocks, introns)
+            if not blocks:
+                return
+
+            sig_key = (
+                tid0,
+                s0,
+                tuple(blocks),
+                frozenset(introns) if introns else None,
+            )
+            cached = sig_cache.get(sig_key)
+            if cached is not None:
+                if cached:
+                    out_buf.append(_format_row(qname_str, cached))
+                return
+
+            min_pos = min(b[0] for b in blocks)
+            max_pos = max(b[1] for b in blocks)
+            bin_min = max(0, min_pos) >> BIN_SHIFT
+            bin_max = max(0, max_pos) >> BIN_SHIFT
+
+            matched = []
+            c_strands = ("+", "-") if s0 == "U" else (s0,)
+            for st_char in c_strands:
+                cs_bins = bins_plus[tid0] if st_char == "+" else bins_minus[tid0]
+                if not cs_bins:
+                    continue
+                b_list_min = cs_bins.get(bin_min)
+                if not b_list_min:
+                    continue
+                b_list_max = cs_bins.get(bin_max)
+                if not b_list_max:
+                    continue
+                candidates = (
+                    b_list_min if len(b_list_min) <= len(b_list_max) else b_list_max
+                )
+                for model in candidates:
+                    if min_pos < model.eff_tx_start or max_pos > model.eff_tx_end:
+                        continue
+                    if introns and not introns.issubset(model.introns):
+                        continue
+                    if _blocks_fit_transcript(blocks, model, end_overhang):
+                        matched.append(model.transcript_id)
+
+            if matched:
+                if len(matched) == 1:
+                    tec_str = matched[0]
+                else:
+                    tec_str = "+".join(sorted(set(matched)))
+                out_buf.append(_format_row(qname_str, tec_str))
+            else:
+                tec_str = ""
+
+            if len(sig_cache) < SIG_CACHE_MAX_ENTRIES:
+                sig_cache[sig_key] = tec_str
+
         cur_qname = first_rec.query_name
         cur_group = [first_rec]
         passed_end = end_voff is not None and first_rec_voff >= end_voff
+        end_block_near = ((end_voff >> 16) - 65536) if end_voff is not None else None
+        near_end = end_voff is not None and (first_rec_voff >> 16) >= end_block_near
+        rec_counter = 0
+        out_buf = []
 
         while True:
-            rec_voff = sf.tell()
+            if end_voff is not None:
+                if near_end:
+                    rec_voff = sf.tell()
+                else:
+                    rec_counter += 1
+                    if (rec_counter & 0x3FF) == 0:
+                        rec_voff = sf.tell()
+                        if (rec_voff >> 16) >= end_block_near:
+                            near_end = True
+                    else:
+                        rec_voff = 0
+            else:
+                rec_voff = 0
+
             try:
                 rec = next(sf)
             except StopIteration:
@@ -600,19 +762,13 @@ def _process_chunk_worker(task):
                 if end_voff is not None and rec_voff >= end_voff:
                     passed_end = True
             else:
-                valid = [
-                    r
-                    for r in cur_group
-                    if not r.is_unmapped
-                    and not r.is_secondary
-                    and not r.is_supplementary
-                    and r.reference_name is not None
-                ]
-                if valid:
-                    tecs = _assign_group_tecs(valid, tx_index, norm_strand, end_overhang)
-                    if tecs:
-                        wr.writerow([cur_qname, "+".join(sorted(tecs))])
+                eval_and_emit(cur_qname, cur_group, out_buf)
+                if len(out_buf) >= WRITE_BUF_LINES:
+                    out_fh.writelines(out_buf)
+                    out_buf.clear()
 
+                if near_end and not rec_voff:
+                    rec_voff = sf.tell()
                 if passed_end or (end_voff is not None and rec_voff > end_voff):
                     cur_group = None
                     break
@@ -623,18 +779,9 @@ def _process_chunk_worker(task):
                     passed_end = True
 
         if cur_group:
-            valid = [
-                r
-                for r in cur_group
-                if not r.is_unmapped
-                and not r.is_secondary
-                and not r.is_supplementary
-                and r.reference_name is not None
-            ]
-            if valid:
-                tecs = _assign_group_tecs(valid, tx_index, norm_strand, end_overhang)
-                if tecs:
-                    wr.writerow([cur_qname, "+".join(sorted(tecs))])
+            eval_and_emit(cur_qname, cur_group, out_buf)
+        if out_buf:
+            out_fh.writelines(out_buf)
 
 
 def run_genome_tec_assignment(
@@ -644,6 +791,7 @@ def run_genome_tec_assignment(
     strandedness="reverse",
     threads=1,
     end_overhang=2,
+    min_parallel_bytes=MIN_PARALLEL_BAM_BYTES,
 ):
     global _GLOBAL_TX_INDEX
 
@@ -651,21 +799,39 @@ def run_genome_tec_assignment(
     threads = max(1, int(threads))
     end_overhang = max(0, int(end_overhang))
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
-    chunks, is_empty = compute_bam_chunks(bam_path, threads)
+    out_dir = os.path.dirname(os.path.abspath(output_csv))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    chunks, is_empty = compute_bam_chunks(
+        bam_path, threads, min_parallel_bytes=min_parallel_bytes
+    )
 
     if is_empty:
         with open(output_csv, "w", newline="\n", encoding="utf-8") as out_fh:
-            csv.writer(out_fh, lineterminator="\n").writerow(
-                ["qname", "bamfile_transcripts"]
-            )
+            out_fh.write("qname,bamfile_transcripts\n")
         return
 
     _GLOBAL_TX_INDEX = load_transcript_index(gtf_path, end_overhang=end_overhang)
 
-    tmp_dir = tempfile.mkdtemp(
-        prefix="tec_parts_", dir=os.path.dirname(os.path.abspath(output_csv))
-    )
+    if len(chunks) == 1:
+        try:
+            _process_chunk_worker(
+                (
+                    0,
+                    bam_path,
+                    chunks[0][0],
+                    chunks[0][1],
+                    output_csv,
+                    norm_strand,
+                    end_overhang,
+                    True,
+                )
+            )
+        finally:
+            _GLOBAL_TX_INDEX = None
+        return
+
+    tmp_dir = tempfile.mkdtemp(prefix="tec_parts_", dir=out_dir or None)
     try:
         part_paths = [
             os.path.join(tmp_dir, f"part_{idx:04d}.csv") for idx in range(len(chunks))
@@ -679,31 +845,29 @@ def run_genome_tec_assignment(
                 part_paths[idx],
                 norm_strand,
                 end_overhang,
+                False,
             )
             for idx, (start_voff, end_voff) in enumerate(chunks)
         ]
 
-        if len(tasks) <= 1:
-            _process_chunk_worker(tasks[0])
+        start_method = mp.get_start_method(allow_none=True) or mp.get_start_method()
+        if start_method == "fork":
+            with mp.Pool(processes=len(tasks)) as pool:
+                pool.map(_process_chunk_worker, tasks)
         else:
-            start_method = mp.get_start_method(allow_none=True) or mp.get_start_method()
-            if start_method == "fork":
-                with mp.Pool(processes=len(tasks)) as pool:
-                    pool.map(_process_chunk_worker, tasks)
-            else:
-                with mp.Pool(
-                    processes=len(tasks),
-                    initializer=_init_pool_worker,
-                    initargs=(gtf_path, end_overhang),
-                ) as pool:
-                    pool.map(_process_chunk_worker, tasks)
+            with mp.Pool(
+                processes=len(tasks),
+                initializer=_init_pool_worker,
+                initargs=(gtf_path, end_overhang),
+            ) as pool:
+                pool.map(_process_chunk_worker, tasks)
 
         with open(output_csv, "wb") as out_bin:
             out_bin.write(b"qname,bamfile_transcripts\n")
             for p_path in part_paths:
                 if os.path.exists(p_path):
                     with open(p_path, "rb") as part_bin:
-                        shutil.copyfileobj(part_bin, out_bin, length=1024 * 1024)
+                        shutil.copyfileobj(part_bin, out_bin, length=4 * 1024 * 1024)
     finally:
         _GLOBAL_TX_INDEX = None
         shutil.rmtree(tmp_dir, ignore_errors=True)

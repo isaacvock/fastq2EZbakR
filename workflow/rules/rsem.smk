@@ -1,5 +1,5 @@
 # Filter STAR transcriptome BAM to surviving UMI-deduplicated querynames when UMI dedup is active
-if UMI_ENABLED:
+if UMI_ENABLED and STAR_PRODUCES_TX_BAM:
 
     rule filter_tx_bam_umi:
         input:
@@ -46,31 +46,59 @@ rule RSEM_index:
 
 
 # Run RSEM to quantify transcript abundances
-rule RSEM:
-    input:
-        bam=TX_BAM_PATTERN,
-        reference=multiext(
-            "rsem_index/reference",
-            ".grp",
-            ".ti",
-            ".transcripts.fa",
-            ".seq",
-            ".idx.fa",
-            ".n2g.idx.fa",
-        ),
-    output:
-        genes_results="results/rsem/{sample}.genes.results",
-        isoforms_results="results/rsem/{sample}.isoforms.results",
-        bam="results/rsem/{sample}.transcript.bam",
-    log:
-        "logs/RSEM/{sample}.log",
-    conda:
-        "../envs/rsem.yaml"
-    threads: 20
-    params:
-        # optional, specify if sequencing is paired-end
-        paired_end=config["PE"],
-        # includes automatic --strandedness mapping unless overridden in rsem_quant_params
-        extra=RSEM_QUANT_EXTRA,
-    script:
-        "../scripts/rsem/rsem-calc.py"
+if RSEM_PRODUCES_TX_BAM:
+
+    rule RSEM:
+        input:
+            bam=TX_BAM_PATTERN,
+            reference=multiext(
+                "rsem_index/reference",
+                ".grp",
+                ".ti",
+                ".transcripts.fa",
+                ".seq",
+                ".idx.fa",
+                ".n2g.idx.fa",
+            ),
+        output:
+            genes_results="results/rsem/{sample}.genes.results",
+            isoforms_results="results/rsem/{sample}.isoforms.results",
+            bam=temp("results/rsem/{sample}.transcript.bam"),
+        log:
+            "logs/RSEM/{sample}.log",
+        conda:
+            "../envs/rsem.yaml"
+        threads: 20
+        params:
+            paired_end=config["PE"],
+            extra=RSEM_QUANT_EXTRA,
+        script:
+            "../scripts/rsem/rsem-calc.py"
+
+else:
+
+    rule RSEM:
+        input:
+            bam=TX_BAM_PATTERN,
+            reference=multiext(
+                "rsem_index/reference",
+                ".grp",
+                ".ti",
+                ".transcripts.fa",
+                ".seq",
+                ".idx.fa",
+                ".n2g.idx.fa",
+            ),
+        output:
+            genes_results="results/rsem/{sample}.genes.results",
+            isoforms_results="results/rsem/{sample}.isoforms.results",
+        log:
+            "logs/RSEM/{sample}.log",
+        conda:
+            "../envs/rsem.yaml"
+        threads: 20
+        params:
+            paired_end=config["PE"],
+            extra=RSEM_QUANT_EXTRA,
+        script:
+            "../scripts/rsem/rsem-calc.py"

@@ -385,6 +385,37 @@ HISAT3N_ALIGN_EXTRA = " ".join(
 )
 
 
+### TEC MODE & TRANSCRIPTOME BAM HELPERS
+
+_raw_tec_mode = str(config.get("tec_mode", "auto")).strip().lower()
+if _raw_tec_mode not in ("auto", "transcriptome", "genome"):
+    raise ValueError(
+        "Unsupported tec_mode '{}'. "
+        "Expected 'auto', 'transcriptome', or 'genome'.".format(config.get("tec_mode"))
+    )
+if _raw_tec_mode == "auto":
+    TEC_MODE = (
+        "transcriptome"
+        if (config["aligner"] == "star" and not config["bam2bakr"])
+        else "genome"
+    )
+elif _raw_tec_mode == "transcriptome":
+    if config["aligner"] != "star" or config["bam2bakr"]:
+        raise ValueError(
+            "tec_mode='transcriptome' requires aligner='star' with FASTQ input (bam2bakr=False). "
+            "Use tec_mode='auto' or tec_mode='genome'."
+        )
+    TEC_MODE = "transcriptome"
+else:
+    TEC_MODE = "genome"
+
+RSEM_NEED_TX_BAM = (
+    bool(config.get("features", {}).get("tec", False))
+    and TEC_MODE == "transcriptome"
+)
+STAR_NEED_TX_BAM = bool(config.get("run_rsem", True)) or RSEM_NEED_TX_BAM
+
+
 ### Extra parameters passed to STAR alignment
 
 STAR_PARAMS = str(config.get("star_align_params", ""))
@@ -420,13 +451,17 @@ else:
     args.extend(["--outSAMattributes"] + sorted(sam_attributes))
 
 # Process --quantMode
-quant_mode = {"TranscriptomeSAM", "GeneCounts"}
+quant_mode = (
+    {"TranscriptomeSAM", "GeneCounts"} if STAR_NEED_TX_BAM else {"GeneCounts"}
+)
 if "--quantMode" in args:
     idx, next_flag_idx = _find_flag_span(args, "--quantMode")
     existing_modes = set(args[idx + 1 : next_flag_idx])
     args[idx + 1 : next_flag_idx] = sorted(existing_modes.union(quant_mode))
 else:
     args.extend(["--quantMode"] + sorted(quant_mode))
+
+STAR_PRODUCES_TX_BAM = "TranscriptomeSAM" in args
 
 # Force --outSAMtype to BAM Unsorted (skipping STAR coordinate sort before sort_filter)
 if "--outSAMtype" in args:
@@ -445,11 +480,11 @@ else:
 STAR_EXTRA = " ".join(args)
 
 
-### RSEM STRANDEDNESS HELPER
+### RSEM STRANDEDNESS & BAM OUTPUT HELPER
 
 _rsem_user_tokens = str(config.get("rsem_quant_params", "")).split()
 if "--strandedness" in _rsem_user_tokens or "--forward-prob" in _rsem_user_tokens:
-    RSEM_QUANT_EXTRA = str(config.get("rsem_quant_params", ""))
+    _rsem_strand_flag = ""
 else:
     if config["strandedness"] == "reverse":
         _rsem_strand_flag = "--strandedness reverse"
@@ -457,14 +492,28 @@ else:
         _rsem_strand_flag = "--strandedness forward"
     else:
         _rsem_strand_flag = "--strandedness none"
-    RSEM_QUANT_EXTRA = " ".join(
-        part
-        for part in [
-            _rsem_strand_flag,
-            str(config.get("rsem_quant_params", "")).strip(),
-        ]
-        if part
+
+_rsem_no_bam_flag = (
+    "--no-bam-output"
+    if (
+        not RSEM_NEED_TX_BAM
+        and "--no-bam-output" not in _rsem_user_tokens
+        and "--output-genome-bam" not in _rsem_user_tokens
     )
+    else ""
+)
+RSEM_PRODUCES_TX_BAM = "--no-bam-output" not in (
+    _rsem_user_tokens + ([_rsem_no_bam_flag] if _rsem_no_bam_flag else [])
+)
+RSEM_QUANT_EXTRA = " ".join(
+    part
+    for part in [
+        _rsem_strand_flag,
+        _rsem_no_bam_flag,
+        str(config.get("rsem_quant_params", "")).strip(),
+    ]
+    if part
+)
 
 
 ### HISAT2 STRANDEDNESS & INDEX BASE
@@ -678,31 +727,6 @@ NORMALIZE = config["normalize"]
 
 def get_input_bams(wildcards):
     return config["samples"][wildcards.sample]
-
-
-### TEC MODE HELPER
-
-_raw_tec_mode = str(config.get("tec_mode", "auto")).strip().lower()
-if _raw_tec_mode not in ("auto", "transcriptome", "genome"):
-    raise ValueError(
-        "Unsupported tec_mode '{}'. "
-        "Expected 'auto', 'transcriptome', or 'genome'.".format(config.get("tec_mode"))
-    )
-if _raw_tec_mode == "auto":
-    TEC_MODE = (
-        "transcriptome"
-        if (config["aligner"] == "star" and not config["bam2bakr"])
-        else "genome"
-    )
-elif _raw_tec_mode == "transcriptome":
-    if config["aligner"] != "star" or config["bam2bakr"]:
-        raise ValueError(
-            "tec_mode='transcriptome' requires aligner='star' with FASTQ input (bam2bakr=False). "
-            "Use tec_mode='auto' or tec_mode='genome'."
-        )
-    TEC_MODE = "transcriptome"
-else:
-    TEC_MODE = "genome"
 
 
 ### TRACK NORMALIZATION HELPERS

@@ -103,11 +103,20 @@ if TEC_MODE == "transcriptome":
                 "logs/read_to_transcripts/{sample}.log",
             conda:
                 "../envs/full.yaml"
-            threads: 4
+            threads: 8
             params:
+                pythonscript=workflow.source_path(
+                    "../scripts/features/transcript_assignment.py"
+                ),
                 strandedness=config["strandedness"],
-            script:
-                "../scripts/features/transcript_assignment.py"
+            shell:
+                """
+                python {params.pythonscript:q} \
+                    -b {input.bam:q} \
+                    -o {output.table:q} \
+                    -s {params.strandedness:q} \
+                    -t {threads} 1> {log:q} 2>&1
+                """
 
     else:
 
@@ -121,11 +130,20 @@ if TEC_MODE == "transcriptome":
                 "logs/read_to_transcripts/{sample}.log",
             conda:
                 "../envs/full.yaml"
-            threads: 4
+            threads: 8
             params:
+                pythonscript=workflow.source_path(
+                    "../scripts/features/transcript_assignment.py"
+                ),
                 strandedness=config["strandedness"],
-            script:
-                "../scripts/features/transcript_assignment.py"
+            shell:
+                """
+                python {params.pythonscript:q} \
+                    -b {input.bam:q} \
+                    -o {output.table:q} \
+                    -s {params.strandedness:q} \
+                    -t {threads} 1> {log:q} 2>&1
+                """
 
 else:
 

@@ -2,17 +2,22 @@
 """Single-pass mutation-stratified browser track & IGV session builder for NR-seq.
 
 Streams a queryname-sorted BAM (`{sample}.s.bam`) and per-read mutation counts
-CSV.GZ (`{sample}_counts.csv.gz`) in lockstep (`O(1)` read-name memory), computes
-strand-resolved cumulative spliced coverage across mutation bins `0..5`, and emits:
+CSV.GZ (`{sample}_counts.csv.gz`) in lockstep (`O(1)` read-name memory), packs
+per-contig splice-block boundary events into compact C `int64` arrays (`array('q')`),
+and streams cumulative spliced coverage across mutation bins `0..5` one chromosome
+at a time (popping each contig immediately after writing) to emit:
   - BigWig (`.bw`) tracks via `pyBigWig` (`--format bigwig` or `--format both`),
   - IGV `.tdf` tracks via `igvtools toTDF` (`--format tdf` or `--format both`),
   - or a portable pre-overlaid `igv_session.xml` (`--write-igv-session`).
 """
 
 import argparse
+from array import array
 from collections import defaultdict
 import concurrent.futures
+import contextlib
 import csv
+import gc
 import gzip
 import itertools
 import os
@@ -22,8 +27,18 @@ import sys
 import tempfile
 from xml.sax.saxutils import escape as xml_escape
 
+try:
+    import numpy as _NP
+except ImportError:  # pragma: no cover - pure-stdlib fallback when numpy is absent
+    _NP = None
+
 import pyBigWig
 import pysam
+
+
+BW_ADD_CHUNK = 500_000
+BG_WRITE_CHUNK = 65_536
+MAX_TOTDF_WORKERS = 4
 
 
 IGV_ASSEMBLY_ALIASES = {
@@ -94,17 +109,40 @@ def load_scale_factor(scale_path, sample, normalize_enabled):
     return 1.0
 
 
-def accumulate_lockstep_deltas(bam_path, counts_gz_path, mut_types, strand_flag):
+def _build_track_strand_lut(strand_flag):
     """
-    Stream `bam_path` and `counts_gz_path` in queryname lockstep and return
-    `(chrom_header, exact_deltas)` where `exact_deltas[(ref_id, m_idx, strand_idx)][pos]`
-    holds a 6-element list of exact mutation-bin coverage deltas at `pos`.
+    Precompute a 256-entry lookup table indexed by `flag & 0xFF`:
+      -1 -> unmapped (`flag & 0x4`), skip
+       0 -> positive RNA track (`pos`)
+       1 -> negative RNA track (`min`)
     """
     strand_check = strand_flag == "F"
-    n_muts = len(mut_types)
+    lut = []
+    for flag in range(256):
+        if flag & 0x4:
+            lut.append(-1)
+            continue
+        is_paired = bool(flag & 0x1)
+        is_rev = bool(flag & 0x10)
+        is_read1 = bool(flag & 0x40)
+        is_rev_orient = (
+            is_paired and (is_read1 == (is_rev == strand_check))
+        ) or ((not is_paired) and (is_rev == strand_check))
+        lut.append(1 if is_rev_orient else 0)
+    return tuple(lut)
 
-    # Map (ref_id, m_idx, strand_idx) -> {coord_0: [d0, d1, d2, d3, d4, d5]}
-    exact_deltas = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0, 0, 0]))
+
+def accumulate_lockstep_events(bam_path, counts_gz_path, mut_types, strand_flag):
+    """
+    Stream `bam_path` and `counts_gz_path` in queryname lockstep and return
+    `(chrom_header, packed_events)` where `packed_events[(ref_id, m_idx, strand_idx)]`
+    is a compact `array('q')` of packed 64-bit boundary events:
+        `(pos << 4) | (k_bin << 1) | is_end`
+    (`is_end == 0` for `+1` block start, `is_end == 1` for `-1` block end).
+    """
+    strand_lut = _build_track_strand_lut(strand_flag)
+    n_muts = len(mut_types)
+    packed_events = defaultdict(lambda: array("q"))
 
     with pysam.AlignmentFile(bam_path, "rb") as sf, gzip.open(
         counts_gz_path, mode="rt", encoding="utf-8", newline=""
@@ -117,43 +155,65 @@ def accumulate_lockstep_deltas(bam_path, counts_gz_path, mut_types, strand_flag)
         reader = csv.reader(gz_fh)
         header = next(reader, None)
         if header is None:
-            return chrom_header, exact_deltas
+            return chrom_header, packed_events
 
         mut_col_indices = [header.index(mt) for mt in mut_types]
         cur_csv_row = next(reader, None)
 
-        for qname, group in itertools.groupby(
-            sf.fetch(until_eof=True), key=lambda rec: rec.query_name
-        ):
-            if cur_csv_row is None or qname != cur_csv_row[0]:
-                # Read group had 0 countable bases in mut_call.py (e.g. indel-masked)
-                continue
-
-            exact_bins = [
-                min(5, max(0, int(cur_csv_row[col_i]))) for col_i in mut_col_indices
-            ]
-            cur_csv_row = next(reader, None)
-
-            for r in group:
-                if r.is_unmapped or r.reference_id < 0:
-                    continue
-                blocks = r.get_blocks()
-                if not blocks:
+        if n_muts == 1:
+            col0 = mut_col_indices[0]
+            for qname, group in itertools.groupby(
+                sf.fetch(until_eof=True), key=lambda rec: rec.query_name
+            ):
+                if cur_csv_row is None or qname != cur_csv_row[0]:
+                    # Read group had 0 countable bases in mut_call.py (e.g. indel-masked)
                     continue
 
-                is_rev_orient = (
-                    r.is_paired and (r.is_read1 == (r.is_reverse == strand_check))
-                ) or (not r.is_paired and (r.is_reverse == strand_check))
-                strand_idx = 1 if is_rev_orient else 0
-                ref_id = r.reference_id
+                v0 = int(cur_csv_row[col0])
+                k_shift = (5 if v0 > 5 else (0 if v0 < 0 else v0)) << 1
+                cur_csv_row = next(reader, None)
 
-                for m_idx in range(n_muts):
-                    k_bin = exact_bins[m_idx]
-                    coord_map = exact_deltas[(ref_id, m_idx, strand_idx)]
+                for r in group:
+                    strand_idx = strand_lut[r.flag & 0xFF]
+                    ref_id = r.reference_id
+                    if strand_idx < 0 or ref_id < 0:
+                        continue
+                    blocks = r.get_blocks()
+                    if not blocks:
+                        continue
+                    ev_append = packed_events[(ref_id, 0, strand_idx)].append
                     for b_start, b_end in blocks:
                         if b_end > b_start:
-                            coord_map[b_start][k_bin] += 1
-                            coord_map[b_end][k_bin] -= 1
+                            ev_append((b_start << 4) | k_shift)
+                            ev_append((b_end << 4) | k_shift | 1)
+        else:
+            for qname, group in itertools.groupby(
+                sf.fetch(until_eof=True), key=lambda rec: rec.query_name
+            ):
+                if cur_csv_row is None or qname != cur_csv_row[0]:
+                    continue
+
+                k_shifts = [
+                    min(5, max(0, int(cur_csv_row[col_i]))) << 1
+                    for col_i in mut_col_indices
+                ]
+                cur_csv_row = next(reader, None)
+
+                for r in group:
+                    strand_idx = strand_lut[r.flag & 0xFF]
+                    ref_id = r.reference_id
+                    if strand_idx < 0 or ref_id < 0:
+                        continue
+                    blocks = r.get_blocks()
+                    if not blocks:
+                        continue
+                    for m_idx in range(n_muts):
+                        k_shift = k_shifts[m_idx]
+                        ev_append = packed_events[(ref_id, m_idx, strand_idx)].append
+                        for b_start, b_end in blocks:
+                            if b_end > b_start:
+                                ev_append((b_start << 4) | k_shift)
+                                ev_append((b_end << 4) | k_shift | 1)
 
         if cur_csv_row is not None:
             raise RuntimeError(
@@ -161,64 +221,99 @@ def accumulate_lockstep_deltas(bam_path, counts_gz_path, mut_types, strand_flag)
                 f"not encountered in queryname-sorted BAM '{bam_path}'."
             )
 
-    return chrom_header, exact_deltas
+    return chrom_header, packed_events
 
 
-def build_cumulative_intervals(coord_map, chrom_len, scaled_sign):
+def build_chrom_cumulative_arrays(event_arr, chrom_len, scaled_sign):
     """
-    Convert sparse exact-bin deltas `coord_map` on one `(ref_id, m_idx, strand_idx)`
-    into 6 lists (for `k = 0..5`) of merged `(start_0, end_0, value)` intervals.
+    Sort one chromosome's packed event buffer `event_arr` (`array('q')`) and sweep
+    coordinates once to return 6 `(starts_uint32, ends_uint32, vals_float64)` tuples
+    (for cumulative mutation bins `k = 0..5`) with adjacent equal-value runs merged.
     """
-    intervals_by_k = [[] for _ in range(6)]
-    if not coord_map:
-        return intervals_by_k
+    starts_by_k = [array("I") for _ in range(6)]
+    ends_by_k = [array("I") for _ in range(6)]
+    vals_by_k = [array("d") for _ in range(6)]
+    if not event_arr:
+        return list(zip(starts_by_k, ends_by_k, vals_by_k))
 
-    coords = sorted(coord_map.keys())
+    if _NP is not None:
+        _NP.frombuffer(event_arr, dtype=_NP.int64).sort()
+        ev_seq = event_arr
+    else:
+        ev_seq = sorted(event_arr)
+
     running_exact = [0, 0, 0, 0, 0, 0]
+    n_ev = len(ev_seq)
+    idx = 0
+    pos = ev_seq[0] >> 4
 
-    for idx in range(len(coords) - 1):
-        pos = coords[idx]
-        next_pos = coords[idx + 1]
-        d_vec = coord_map[pos]
-        for k in range(6):
-            running_exact[k] += d_vec[k]
+    while True:
+        while idx < n_ev:
+            ev = ev_seq[idx]
+            ev_pos = ev >> 4
+            if ev_pos != pos:
+                next_pos = ev_pos
+                break
+            low = ev & 0xF
+            k_bin = low >> 1
+            if low & 1:
+                running_exact[k_bin] -= 1
+            else:
+                running_exact[k_bin] += 1
+            idx += 1
+        else:
+            break
 
-        if next_pos <= pos or pos >= chrom_len:
-            continue
-        seg_start = max(0, pos)
-        seg_end = min(chrom_len, next_pos)
-        if seg_end <= seg_start:
-            continue
+        if next_pos > pos and pos < chrom_len:
+            seg_start = 0 if pos < 0 else pos
+            seg_end = chrom_len if next_pos > chrom_len else next_pos
+            if seg_end > seg_start:
+                cum = 0
+                for k in range(5, -1, -1):
+                    cum += running_exact[k]
+                    if cum > 0:
+                        val = scaled_sign * cum
+                        s_arr = starts_by_k[k]
+                        e_arr = ends_by_k[k]
+                        v_arr = vals_by_k[k]
+                        if e_arr and e_arr[-1] == seg_start and v_arr[-1] == val:
+                            e_arr[-1] = seg_end
+                        else:
+                            s_arr.append(seg_start)
+                            e_arr.append(seg_end)
+                            v_arr.append(val)
 
-        cum = 0
-        for k in range(5, -1, -1):
-            cum += running_exact[k]
-            if cum > 0:
-                val = scaled_sign * cum
-                k_list = intervals_by_k[k]
-                if k_list and k_list[-1][1] == seg_start and k_list[-1][2] == val:
-                    k_list[-1] = (k_list[-1][0], seg_end, val)
-                else:
-                    k_list.append((seg_start, seg_end, val))
+        pos = next_pos
 
-    return intervals_by_k
+    return list(zip(starts_by_k, ends_by_k, vals_by_k))
 
 
-def write_bigwig_track(out_path, chrom_header, intervals_per_ref):
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    bw = pyBigWig.open(out_path, "w")
-    try:
-        bw.addHeader(chrom_header)
-        for ref_id, (chrom, _chrom_len) in enumerate(chrom_header):
-            segs = intervals_per_ref[ref_id]
-            if not segs:
-                continue
-            starts = [s[0] for s in segs]
-            ends = [s[1] for s in segs]
-            vals = [float(s[2]) for s in segs]
-            bw.addEntries([chrom] * len(segs), starts, ends=ends, values=vals)
-    finally:
-        bw.close()
+def append_chrom_to_bigwig(bw, chrom, starts_arr, ends_arr, vals_arr):
+    n_segs = len(starts_arr)
+    if n_segs == 0:
+        return
+    for off in range(0, n_segs, BW_ADD_CHUNK):
+        end_off = min(n_segs, off + BW_ADD_CHUNK)
+        chunk_len = end_off - off
+        bw.addEntries(
+            [chrom] * chunk_len,
+            list(starts_arr[off:end_off]),
+            ends=list(ends_arr[off:end_off]),
+            values=list(vals_arr[off:end_off]),
+        )
+
+
+def append_chrom_to_bedgraph(fh, chrom, starts_arr, ends_arr, vals_arr):
+    n_segs = len(starts_arr)
+    if n_segs == 0:
+        return False
+    for off in range(0, n_segs, BG_WRITE_CHUNK):
+        end_off = min(n_segs, off + BG_WRITE_CHUNK)
+        fh.writelines(
+            f"{chrom}\t{starts_arr[i]}\t{ends_arr[i]}\t{vals_arr[i]:.6g}\n"
+            for i in range(off, end_off)
+        )
+    return True
 
 
 def bedgraph_header(sample, mut_type, k_bin, strand_name):
@@ -239,29 +334,8 @@ def bedgraph_header(sample, mut_type, k_bin, strand_name):
     )
 
 
-def write_bedgraph_and_tdf(
-    bg_path,
-    tdf_path,
-    chrom_sizes_path,
-    igv_workdir,
-    sample,
-    mut_type,
-    k_bin,
-    strand_name,
-    chrom_header,
-    intervals_per_ref,
-):
+def convert_bedgraph_to_tdf(bg_path, tdf_path, chrom_sizes_path, igv_workdir, jvm_env):
     os.makedirs(os.path.dirname(os.path.abspath(tdf_path)), exist_ok=True)
-    wrote_any = False
-    with open(bg_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(bedgraph_header(sample, mut_type, k_bin, strand_name))
-        for ref_id, (chrom, _chrom_len) in enumerate(chrom_header):
-            for seg_start, seg_end, val in intervals_per_ref[ref_id]:
-                fh.write(f"{chrom}\t{seg_start}\t{seg_end}\t{val:.6g}\n")
-                wrote_any = True
-        if not wrote_any and chrom_header:
-            fh.write(f"{chrom_header[0][0]}\t0\t1\t0\n")
-
     if os.path.exists(tdf_path):
         os.remove(tdf_path)
 
@@ -275,8 +349,17 @@ def write_bedgraph_and_tdf(
         os.path.abspath(chrom_sizes_path),
     ]
     proc = subprocess.run(
-        cmd, cwd=igv_workdir, capture_output=True, text=True, check=False
+        cmd,
+        cwd=igv_workdir,
+        env=jvm_env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    try:
+        os.remove(bg_path)
+    except OSError:
+        pass
     if proc.returncode != 0:
         raise RuntimeError(
             f"igvtools toTDF failed for {tdf_path} (exit {proc.returncode}):\n"
@@ -433,54 +516,51 @@ def run_sample_tracks(args):
         flush=True,
     )
 
-    chrom_header, exact_deltas = accumulate_lockstep_deltas(
+    chrom_header, packed_events = accumulate_lockstep_events(
         args.bam, args.counts, mut_types, args.strand
     )
     if not chrom_header:
         raise RuntimeError(f"No @SQ reference contigs found in BAM header: {args.bam}")
 
-    # Precompute cumulative intervals: (m_idx, strand_idx, k) -> list[ref_id] of intervals
-    all_intervals = {
-        (m_idx, s_idx, k): [[] for _ in range(len(chrom_header))]
-        for m_idx in range(len(mut_types))
-        for s_idx in (0, 1)
-        for k in range(6)
-    }
+    with contextlib.ExitStack() as stack:
+        tmp_dir = (
+            stack.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix=f"igv_{args.sample}_", dir=args.out_dir
+                )
+            )
+            if want_tdf
+            else None
+        )
 
-    for ref_id, (_chrom, chrom_len) in enumerate(chrom_header):
-        for m_idx in range(len(mut_types)):
-            for s_idx, sign in ((0, 1.0), (1, -1.0)):
-                cmap = exact_deltas.get((ref_id, m_idx, s_idx))
-                if not cmap:
-                    continue
-                by_k = build_cumulative_intervals(cmap, chrom_len, sign * norm_val)
-                for k in range(6):
-                    all_intervals[(m_idx, s_idx, k)][ref_id] = by_k[k]
+        bw_handles = {}
+        if want_bw:
+            for m_idx, mt in enumerate(mut_types):
+                for s_idx, s_name in ((0, "pos"), (1, "min")):
+                    for k in range(6):
+                        bw_path = os.path.join(
+                            bw_out_dir, f"{args.sample}.{mt}.{k}.{s_name}.bw"
+                        )
+                        os.makedirs(
+                            os.path.dirname(os.path.abspath(bw_path)), exist_ok=True
+                        )
+                        bw = pyBigWig.open(bw_path, "w")
+                        bw.addHeader(chrom_header)
+                        bw_handles[(m_idx, s_idx, k)] = bw
 
-    if want_bw:
-        for m_idx, mt in enumerate(mut_types):
-            for s_idx, s_name in ((0, "pos"), (1, "min")):
-                for k in range(6):
-                    bw_path = os.path.join(
-                        bw_out_dir, f"{args.sample}.{mt}.{k}.{s_name}.bw"
-                    )
-                    write_bigwig_track(
-                        bw_path, chrom_header, all_intervals[(m_idx, s_idx, k)]
-                    )
-
-    if want_tdf:
-        with tempfile.TemporaryDirectory(
-            prefix=f"igv_{args.sample}_", dir=args.out_dir
-        ) as tmp_dir:
+        bg_handles = {}
+        bg_wrote_any = {}
+        tdf_jobs = []
+        if want_tdf:
             chrom_sizes_path = os.path.join(tmp_dir, f"{args.sample}.chrom.sizes")
             with open(chrom_sizes_path, "w", encoding="utf-8", newline="\n") as c_fh:
                 for chrom, length in chrom_header:
                     c_fh.write(f"{chrom}\t{length}\n")
 
-            jobs = []
             for m_idx, mt in enumerate(mut_types):
                 for s_idx, s_name in ((0, "pos"), (1, "min")):
                     for k in range(6):
+                        key = (m_idx, s_idx, k)
                         job_work = os.path.join(tmp_dir, f"job_{mt}_{k}_{s_name}")
                         os.makedirs(job_work, exist_ok=True)
                         bg_path = os.path.join(
@@ -489,27 +569,79 @@ def run_sample_tracks(args):
                         tdf_path = os.path.join(
                             args.out_dir, f"{args.sample}.{mt}.{k}.{s_name}.tdf"
                         )
-                        jobs.append(
-                            (
-                                bg_path,
-                                tdf_path,
-                                chrom_sizes_path,
-                                job_work,
-                                args.sample,
-                                mt,
-                                k,
-                                s_name,
-                                chrom_header,
-                                all_intervals[(m_idx, s_idx, k)],
-                            )
+                        bg_fh = open(
+                            bg_path,
+                            "w",
+                            encoding="utf-8",
+                            newline="\n",
+                            buffering=1024 * 1024,
                         )
+                        bg_fh.write(bedgraph_header(args.sample, mt, k, s_name))
+                        bg_handles[key] = bg_fh
+                        bg_wrote_any[key] = False
+                        tdf_jobs.append((bg_path, tdf_path, chrom_sizes_path, job_work))
 
-            max_workers = max(1, min(int(args.threads), len(jobs)))
+        # Stream one chromosome at a time, popping raw events as soon as each contig finishes
+        try:
+            for ref_id, (chrom, chrom_len) in enumerate(chrom_header):
+                for m_idx in range(len(mut_types)):
+                    for s_idx, sign in ((0, 1.0), (1, -1.0)):
+                        ev_arr = packed_events.pop((ref_id, m_idx, s_idx), None)
+                        if not ev_arr:
+                            continue
+                        arrays_by_k = build_chrom_cumulative_arrays(
+                            ev_arr, chrom_len, sign * norm_val
+                        )
+                        del ev_arr
+                        for k in range(6):
+                            s_arr, e_arr, v_arr = arrays_by_k[k]
+                            if not s_arr:
+                                continue
+                            key = (m_idx, s_idx, k)
+                            if want_bw:
+                                append_chrom_to_bigwig(
+                                    bw_handles[key], chrom, s_arr, e_arr, v_arr
+                                )
+                            if want_tdf:
+                                if append_chrom_to_bedgraph(
+                                    bg_handles[key], chrom, s_arr, e_arr, v_arr
+                                ):
+                                    bg_wrote_any[key] = True
+                        del arrays_by_k
+        finally:
+            for bw in list(bw_handles.values()):
+                bw.close()
+            bw_handles.clear()
+            for key, bg_fh in bg_handles.items():
+                try:
+                    if not bg_wrote_any.get(key, False) and chrom_header:
+                        bg_fh.write(f"{chrom_header[0][0]}\t0\t1\t0\n")
+                finally:
+                    bg_fh.close()
+            bg_handles.clear()
+
+        # Release all Python coverage buffers BEFORE Java toTDF spawns
+        packed_events.clear()
+        del packed_events
+        gc.collect()
+
+        if want_tdf:
+            jvm_env = os.environ.copy()
+            if (
+                "_JAVA_OPTIONS" not in jvm_env
+                and "JAVA_TOOL_OPTIONS" not in jvm_env
+            ):
+                jvm_env["JAVA_TOOL_OPTIONS"] = "-Xmx2g"
+
+            max_workers = max(
+                1, min(int(args.threads), MAX_TOTDF_WORKERS, len(tdf_jobs))
+            )
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=max_workers
             ) as executor:
                 futures = [
-                    executor.submit(write_bedgraph_and_tdf, *job) for job in jobs
+                    executor.submit(convert_bedgraph_to_tdf, *job, jvm_env)
+                    for job in tdf_jobs
                 ]
                 for fut in futures:
                     fut.result()
