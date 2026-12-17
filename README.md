@@ -4,6 +4,9 @@ fastq2EZbakR is a Snakemake pipeline designed to process nucleotide recoding RNA
 
 **Documentation can be found here: [https://fastq2ezbakr.readthedocs.io/en/latest/](https://fastq2ezbakr.readthedocs.io/en/latest/)**
 
+> [!NOTE]
+> **New in v1.0+ (latest: v1.1.1):** `fastq2EZbakR` has been substantially overhauled starting in `v1.0.0`. It is now faster, uses a fraction of the RAM and temporary disk space (even on >100M-read libraries), and adds `HISAT-3N` alignment, control-free SNP/anomaly masking, UMI deduplication, NR-seq MultiQC reports, Arrow/Parquet output, and pre-styled BigWig/IGV sessions. Older `config.yaml` files remain backwards-compatible, but you should redploy with Snakedeploy to get the new config.
+
 ### Want to learn more about how to interpret and analyze NR-seq data?
 
 Check out some of the blogs I have written on the topic:
